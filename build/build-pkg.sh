@@ -38,6 +38,16 @@ build_one() {
 	pdir="$1"; category="$2"; name="$3"; origin="$4"
 	mk="${pdir}/Makefile"
 	version="$(mkval "$mk" PLUGIN_VERSION)"
+	# auto-version from git: keep major.minor from the Makefile, use the commit
+	# count as the patch number so every pushed commit is a higher version and
+	# `pkg upgrade` picks it up with no manual bumping. Falls back to the static
+	# Makefile version outside a git checkout.
+	if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+		gc="$(git -C "$ROOT" rev-list --count HEAD 2>/dev/null || echo '')"
+		if [ -n "$gc" ]; then
+			version="$(printf '%s' "$version" | cut -d. -f1-2).${gc}"
+		fi
+	fi
 	comment="$(mkval "$mk" PLUGIN_COMMENT)"
 	maintainer="$(mkval "$mk" PLUGIN_MAINTAINER)"
 	www="$(mkval "$mk" PLUGIN_WWW)"
