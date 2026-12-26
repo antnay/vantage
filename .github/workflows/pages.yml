@@ -50,7 +50,8 @@ jobs:
           usesh: true
           run: |
             set -e
-            sh build/make-repo.sh
+            # stamp packages with the firewall's ABI (CI builds on an older FreeBSD)
+            VANTAGE_ABI=FreeBSD:15:amd64 sh build/make-repo.sh
             cp repo-keys/repo.pub repo/repo.pub   # publish the pubkey alongside the catalog
 
       - uses: actions/upload-pages-artifact@v3

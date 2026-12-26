@@ -93,9 +93,6 @@ build_one() {
 		printf 'maintainer: %s\n' "${maintainer:-root@localhost}"
 		printf 'www: %s\n' "${www:-https://opnsense.org}"
 		printf 'prefix: /usr/local\n'
-		# noarch: pure PHP/JS/CSS, so it installs on any FreeBSD version/arch
-		# (lets a CI FreeBSD VM build packages that install on the firewall).
-		printf 'arch: "freebsd:*:*"\n'
 		printf 'categories: [%s]\n' "$category"
 		printf 'licenselogic: single\n'
 		printf 'licenses: [BSD2CLAUSE]\n'
@@ -115,8 +112,15 @@ build_one() {
 		printf '}\n'
 	} > "$manifest"
 
-	echo "==> pkg create ${name}"
-	pkg create -r "$stage" -M "$manifest" -p "$plist" -o "$OUT"
+	echo "==> pkg create ${name}${VANTAGE_ABI:+ (ABI ${VANTAGE_ABI})}"
+	# VANTAGE_ABI lets the CI (which runs on an older FreeBSD) stamp packages with
+	# the firewall's ABI (e.g. FreeBSD:15:amd64). Empty = use the build host's ABI
+	# (correct when building directly on the firewall).
+	if [ -n "${VANTAGE_ABI:-}" ]; then
+		pkg -o ABI="$VANTAGE_ABI" create -r "$stage" -M "$manifest" -p "$plist" -o "$OUT"
+	else
+		pkg create -r "$stage" -M "$manifest" -p "$plist" -o "$OUT"
+	fi
 	# pkg names the file <name>-<version>.pkg (or .txz on older pkg)
 	echo "    -> $(ls -1 "${OUT}/${name}-${version}".* 2>/dev/null | tr '\n' ' ')"
 }
