@@ -387,9 +387,10 @@
             if (res[12] && res[12].layout && typeof res[12].layout === 'object' && !S.pinsDirty && !S.arrange) {
                 var pins = {};
                 Object.keys(res[12].layout).forEach(function (m) {
-                    var v = res[12].layout[m], mm = normMac(m);
-                    if (mm && Array.isArray(v) && v.length >= 2 && isFinite(v[0]) && isFinite(v[1])) {
-                        pins[mm] = [+v[0], +v[1]];
+                    var v = res[12].layout[m];
+                    var key = (m === 'fw' || m === 'internet') ? m : normMac(m);
+                    if (key && Array.isArray(v) && v.length >= 2 && isFinite(v[0]) && isFinite(v[1])) {
+                        pins[key] = [+v[0], +v[1]];
                     }
                 });
                 S.pins = pins;
@@ -929,6 +930,30 @@
         return S.apOf[d.mac] ? 'ap' : guessIcon(d);
     }
 
+    /*
+     * A coarse auto-detected device type, best-effort, for grouping/filtering and icon hints:
+     *   wap    — a wireless access point (a known AP on the map, or an AP-ish icon)
+     *   client — a person's device (laptop, desktop, phone, tablet)
+     *   iot    — a smart-home / appliance / media / camera / console device
+     *   other  — everything else (switch, server, NAS, router, unknown): the safe fallback
+     * Reuses the existing icon heuristics (vendor/MAC OUI + hostname via guessIcon) and AP markers,
+     * so it never needs new data and degrades to 'other' when the data is thin.
+     */
+    var TYPE_OF_ICON = {
+        ap: 'wap',
+        laptop: 'client', desktop: 'client', mobile: 'client', tablet: 'client',
+        tv: 'iot', game: 'iot', camera: 'iot', printer: 'iot', iot: 'iot', speaker: 'iot', watch: 'iot', car: 'iot'
+        /* switch, router, server, nas, other -> 'other' by falling through */
+    };
+    var TYPE_LABELS = { wap: 'Access point', client: 'Client', iot: 'IoT', other: 'Other' };
+
+    function deviceType(d) {
+        if (S.apOf[d.mac]) {
+            return 'wap';
+        }
+        return TYPE_OF_ICON[iconKey(d)] || 'other';
+    }
+
     function matches(d) {
         if (!S.showOffline && !d.online && !S.blocked[d.mac]) {
             return false;
@@ -1096,22 +1121,18 @@
             renderMap();
             arrangeUi();
         });
-        /* Auto arrange: drop every manual position and let the automatic layout
-           tidy the map; saves at once unless we are mid-Arrange (Done saves then) */
+        /* Auto arrange: lay everything out tidily — groups in a horizontal row, each group's
+           members in a compact grid (rows AND columns). Saves at once unless mid-Arrange. */
         root.querySelector('[data-usn="auto"]').addEventListener('click', function () {
-            if (!Object.keys(S.pins).length) {
-                toast(t('autoAlready', 'The map is already arranged automatically.'), 'info');
-                return;
-            }
             pushUndo();
-            S.pins = {};
+            autoArrange();
             S.pinsDirty = true;
             renderMap();
             arrangeUi();
             if (!S.arrange) {
                 saveLayout().then(function (ok) {
                     if (ok) {
-                        toast(t('autoArranged', 'Devices arranged automatically.'), 'info');
+                        toast(t('autoArranged', 'Devices arranged into tidy groups.'), 'info');
                     }
                 });
             }
@@ -1219,6 +1240,9 @@
         });
         document.addEventListener('visibilitychange', function () {
             root.classList.toggle('usn-paused', document.hidden);
+            if (document.hidden) {           // stop the link pulses while the tab is in the background
+                root.querySelectorAll('.usn-link-dot').forEach(function (d) { pulseDot(d, false); });
+            }
         });
         bindCanvas();
         bindPanel();
@@ -1302,6 +1326,10 @@
         if (vl && vl.indexOf(d.ifid || 'other') === -1) {
             return false;
         }
+        var ty = facetSet('type');
+        if (ty && ty.indexOf(deviceType(d)) === -1) {
+            return false;
+        }
         var lb = facetSet('label');
         if (lb) {
             var l = S.labels[mac];
@@ -1314,7 +1342,7 @@
     }
 
     function anyFacet() {
-        return ['status', 'client', 'vlan', 'label'].some(function (a) { return facetSet(a); });
+        return ['status', 'client', 'type', 'vlan', 'label'].some(function (a) { return facetSet(a); });
     }
 
     /* the branch (this node, its ancestors and descendants) kept lit by Spotlight */
@@ -1364,10 +1392,10 @@
         });
     }
 
-    var RAIL_SECTIONS = ['status', 'client', 'vlan', 'label'];
+    var RAIL_SECTIONS = ['status', 'client', 'type', 'vlan', 'label'];
 
     function railCounts() {
-        var c = { status: { online: 0, offline: 0 }, client: { wired: 0, wifi: 0 }, vlan: {}, label: {} };
+        var c = { status: { online: 0, offline: 0 }, client: { wired: 0, wifi: 0 }, type: {}, vlan: {}, label: {} };
         Object.keys(S.devices).forEach(function (m) {
             var d = S.devices[m];
             if (!S.showOffline && !d.online) {
@@ -1375,6 +1403,8 @@
             }
             c.status[d.online ? 'online' : 'offline'] += 1;
             c.client[isWifi(m) ? 'wifi' : 'wired'] += 1;
+            var tk = deviceType(d);
+            c.type[tk] = (c.type[tk] || 0) + 1;
             var vk = d.ifid || 'other';
             c.vlan[vk] = (c.vlan[vk] || 0) + 1;
             var l = S.labels[m];
@@ -1419,6 +1449,14 @@
         html += railSection('client', t('clients', 'Client devices'),
             railCheck('client', 'wired', t('wired', 'Wired'), c.client.wired) +
             railCheck('client', 'wifi', t('wifi', 'Wi-Fi'), c.client.wifi));
+        /* auto-detected device type: client / IoT / access point / other */
+        var typeOrder = ['client', 'iot', 'wap', 'other'];
+        var typeRows = typeOrder.filter(function (k) { return c.type[k]; }).map(function (k) {
+            return railCheck('type', k, t('type_' + k, TYPE_LABELS[k]), c.type[k]);
+        }).join('');
+        if (typeRows) {
+            html += railSection('type', t('deviceTypes', 'Device type'), typeRows);
+        }
         var vlans = S.interfaces.filter(function (i) { return !i.uplink; }).map(function (i) {
             return railCheck('vlan', i.id, i.name + (i.vlan ? ' · VLAN ' + i.vlan : ''), c.vlan[i.id] || 0);
         }).join('');
@@ -1555,6 +1593,76 @@
         savePrefs();
         renderRail();
         applyDim();
+    }
+
+    /* ------------------------------------------------ dragging a whole group
+     * Dragging a zone box or group heading moves every member by the same delta: we record each
+     * member's starting position, then on drop convert "start + delta" back into each member's pin.
+     * Only members that have a real draggable node (a parent, or an absolute hw pin) are moved.
+     */
+    function draggableDev(m) {
+        var n = nodeOf(m);
+        return !!(S.devices[m] && n && n.parent);
+    }
+
+    function groupDragMembers(key) {
+        /* a VLAN zone, or a network heading: every device on that network */
+        if (key.indexOf('vlan:') === 0) {
+            var vid = key.slice(5);
+            return Object.keys(S.devices).filter(function (m) {
+                return (S.devices[m].ifid || 'other') === vid && matches(S.devices[m]) && draggableDev(m);
+            });
+        }
+        if (key.indexOf('group-head:') === 0) {
+            var hid = key.slice(11);           // a network group id: 'net:<ifid>', 'other', or 'all'
+            if (hid === 'all') {
+                return Object.keys(S.devices).filter(function (m) { return matches(S.devices[m]) && draggableDev(m); });
+            }
+            var ifid = hid.indexOf('net:') === 0 ? hid.slice(4) : 'other';
+            return Object.keys(S.devices).filter(function (m) {
+                return (S.devices[m].ifid || 'other') === ifid && matches(S.devices[m]) && draggableDev(m);
+            });
+        }
+        /* a saved group's zone */
+        var gid = key.indexOf('group:') === 0 ? key.slice(6) : '';
+        var g = S.groups.filter(function (x) { return x.id === gid; })[0];
+        if (!g) {
+            return null;
+        }
+        return g.members.filter(draggableDev);
+    }
+
+    function groupStartPins(members) {
+        var start = {};
+        members.forEach(function (m) {
+            var n = nodeOf(m);
+            if (n) {
+                start[m] = [n.x, n.y];
+            }
+        });
+        return start;
+    }
+
+    function commitGroupDrag(gd) {
+        var moved = false;
+        gd.members.forEach(function (m) {
+            var n = nodeOf(m);
+            var s = gd.start[m];
+            if (!n || !n.parent || !s) {
+                return;
+            }
+            var pin = pinAt(n, s[0] + gd.dx, s[1] + gd.dy);
+            if (JSON.stringify(S.pins[m] || null) !== JSON.stringify(pin)) {
+                if (!moved) {
+                    pushUndo();
+                    moved = true;
+                }
+                S.pins[m] = pin;
+            }
+        });
+        if (moved) {
+            S.pinsDirty = true;
+        }
     }
 
     function groupCreate() {
@@ -1954,6 +2062,33 @@
         }
     }
 
+    /*
+     * The only moving thing on the map: one very gentle pulse on a link's midpoint dot while it
+     * carries real traffic. A single slow cycle (~5 s, ease-in-out both ways) on a tiny element,
+     * opacity + transform only — compositor-cheap, never a full-layer repaint (that was the old
+     * 400% GPU bug). One running animation per active dot; cancelled the moment it goes idle, and
+     * never started when the tab is hidden or reduced-motion is on.
+     */
+    var PULSE_MIN = 256000;      /* bits/s: only genuinely active links pulse */
+    function pulseDot(dot, active) {
+        if (!dot) {
+            return;
+        }
+        var want = active && !reduceMotion() && !document.hidden && typeof dot.animate === 'function';
+        if (want && !dot.__usnPulse) {
+            try {
+                dot.__usnPulse = dot.animate(
+                    [{ opacity: 0.45, transform: 'scale(0.82)' },
+                     { opacity: 1, transform: 'scale(1.18)' },
+                     { opacity: 0.45, transform: 'scale(0.82)' }],
+                    { duration: 5000, iterations: Infinity, easing: 'ease-in-out' });
+            } catch (e) { /* ignore */ }
+        } else if (!want && dot.__usnPulse) {
+            try { dot.__usnPulse.cancel(); } catch (e2) { /* ignore */ }
+            dot.__usnPulse = null;
+        }
+    }
+
     function updateFlows(total, perNet, other) {
         root.querySelectorAll('[data-usn-wire]').forEach(function (w) {
             var key = w.getAttribute('data-usn-wire');
@@ -1965,7 +2100,9 @@
                 drivePath(p[0], r.in, true);
                 drivePath(p[1], r.out, false);
             }
-            w.classList.toggle('is-busy', !!S.live && (r.in + r.out) > 8000 && !w.classList.contains('is-blocked'));
+            var busy = !!S.live && (r.in + r.out) > 8000 && !w.classList.contains('is-blocked');
+            w.classList.toggle('is-busy', busy);
+            pulseDot(w.querySelector('.usn-link-dot'), !!S.live && (r.in + r.out) > PULSE_MIN && !w.classList.contains('is-blocked'));
         });
     }
 
@@ -2463,6 +2600,13 @@
     var GRID = 10;            /* the snap of a move, in map pixels */
     var PIN_GAP = 40;         /* the least room between a device and what it connects through */
 
+    /* the firewall and the Internet/gateway nodes can be moved too. They have no cable parent to
+       offset from, so their pin is an ABSOLUTE [x, y] on the map, stored under a reserved key
+       ('fw' / 'internet') that can never collide with a MAC (MACs always contain ':'). */
+    function hwKey(n) {
+        return n.kind === 'fw' ? 'fw' : n.kind === 'internet' ? 'internet' : '';
+    }
+
     function pinOf(n) {
         if (n.kind !== 'dev') {
             return null;
@@ -2476,6 +2620,18 @@
             return null;
         }
         return S.pins[n.d.mac] || null;
+    }
+
+    /* the absolute pin of a hardware node (fw / internet), live while it is being dragged */
+    function hwPinOf(n) {
+        var key = hwKey(n);
+        if (!key) {
+            return null;
+        }
+        if (S.drag && S.drag.mac === key) {
+            return S.drag.pin;
+        }
+        return S.pins[key] || null;
     }
 
     /* the top edge a device may go to: below what it connects through; for the firewall,
@@ -2493,6 +2649,19 @@
         if (!anyPin) {
             return;
         }
+        /* 0: the hardware nodes (fw / internet) sit at their absolute pin; their shift from the
+           automatic place then carries through to everything below them (preorder) */
+        nodes.forEach(function (n) {
+            if (!hwKey(n)) {
+                return;
+            }
+            var hp = hwPinOf(n);
+            n.moved = !!hp;
+            if (hp) {
+                n.x = Math.max(PAD, hp[0]);
+                n.y = Math.max(PAD, hp[1]);
+            }
+        });
         /* 1: where everything goes (preorder: a parent is final before its devices) */
         nodes.forEach(function (n) {
             var p = n.parent;
@@ -2547,6 +2716,18 @@
             }
             n.side = side;
         });
+        /* live group drag: shift every member node by the current delta from where it started */
+        if (S.groupDrag) {
+            var gd = S.groupDrag;
+            gd.members.forEach(function (m) {
+                var nd = nodes.filter(function (q) { return q.kind === 'dev' && q.d.mac === m; })[0];
+                var s = gd.start[m];
+                if (nd && s) {
+                    nd.x = s[0] + gd.dx;
+                    nd.y = s[1] + gd.dy;
+                }
+            });
+        }
         /* a network's heading band spans its devices not moved by hand (else all of them) */
         heads.forEach(function (hd) {
             var ids = {};
@@ -3524,16 +3705,26 @@
         });
     }
 
-    function nodeOf(mac) {
+    /* the layout node for a drag key: a MAC for a device, or 'fw' / 'internet' for the hardware */
+    function nodeOf(key) {
         var L = S.layout;
-        return L ? L.nodes.filter(function (n) { return n.kind === 'dev' && n.d.mac === mac; })[0] : null;
+        if (!L) {
+            return null;
+        }
+        if (key === 'fw' || key === 'internet') {
+            return L.nodes.filter(function (n) { return hwKey(n) === key; })[0] || null;
+        }
+        return L.nodes.filter(function (n) { return n.kind === 'dev' && n.d.mac === key; })[0];
     }
 
     /* move one device by hand: its new top-left, snapped, kept clear of its parent */
     function pinAt(n, x, y) {
-        var p = n.parent;
         x = Math.round(x / GRID) * GRID;
         y = Math.round(y / GRID) * GRID;
+        if (hwKey(n)) {                    // hardware node: an absolute, snapped position
+            return [Math.max(PAD, x), Math.max(PAD, y)];
+        }
+        var p = n.parent;
         y = Math.max(y, minY(p));
         x = Math.max(PAD, x);
         return [Math.round(x - p.x), Math.round(y - p.y)];
@@ -3558,7 +3749,8 @@
             if (el) {
                 el.style.left = n.x + 'px';
                 el.style.top = n.y + 'px';
-                el.classList.toggle('is-moving', n.kind === 'dev' && n.d.mac === S.drag.mac);
+                var key = n.kind === 'dev' ? n.d.mac : hwKey(n);
+                el.classList.toggle('is-moving', !!key && key === S.drag.mac);
             }
         });
         L.heads.forEach(function (hd) {
@@ -3606,6 +3798,86 @@
             wires.setAttribute('height', L.h);
             wires.setAttribute('viewBox', '0 0 ' + L.w + ' ' + L.h);
         }
+        if (S.groupDrag) {               // keep the zone boxes under the members while dragging a group
+            drawZones();
+        }
+    }
+
+    /*
+     * Auto arrange (tidy): lay the groups out in a horizontal row, and inside each group pack the
+     * top-level members into a compact grid (rows AND columns) instead of one long line. Each
+     * top-level member keeps its own subtree below it (children follow their pinned parent), so a
+     * switch with its devices stays together. We only pin the top-level members; everything under
+     * them rides along. Members with a subtree get a taller grid cell so rows never collide.
+     */
+    var AUTO_GAP_X = 40;      /* space between grid columns, on top of the node width */
+    var AUTO_GAP_Y = 40;      /* space between grid rows, on top of the cell height */
+    var AUTO_GROUP_GAP = 72;  /* space between one group's block and the next */
+
+    function autoArrange() {
+        S.pins = {};
+        var saveDrag = S.drag, saveGroupDrag = S.groupDrag;
+        S.drag = null;
+        S.groupDrag = null;
+        var L = layoutTree(buildTree());          // the automatic structure, with no pins
+        var fw = L.nodes.filter(function (n) { return n.kind === 'fw'; })[0];
+        if (!fw) {
+            S.drag = saveDrag;
+            S.groupDrag = saveGroupDrag;
+            return;
+        }
+        /* the extent of a top-level member's whole subtree in the automatic layout */
+        function extent(n) {
+            var x1 = n.x, y1 = n.y, x2 = n.x + n.w, y2 = n.y + n.h;
+            function walk(k) {
+                x1 = Math.min(x1, k.x); y1 = Math.min(y1, k.y);
+                x2 = Math.max(x2, k.x + k.w); y2 = Math.max(y2, k.y + k.h);
+                (k.kids || []).forEach(walk);
+            }
+            (n.kids || []).forEach(walk);
+            return { w: x2 - x1, h: y2 - y1, offx: n.x - x1 };   // offx: member's x inside its own block
+        }
+        /* group top-level members (direct fw children) by their network, keeping group order */
+        var byGroup = [];
+        var seen = {};
+        L.nodes.forEach(function (n) {
+            if (n.kind !== 'dev' || n.parent !== fw) {
+                return;
+            }
+            var gk = n.d.ifid || 'other';
+            if (!seen[gk]) {
+                seen[gk] = { key: gk, members: [] };
+                byGroup.push(seen[gk]);
+            }
+            seen[gk].members.push(n);
+        });
+        var topY = rowY(2);                       // the first device tier, below the firewall lanes
+        var cursorX = PAD;
+        byGroup.forEach(function (g) {
+            var members = g.members;
+            var cols = Math.max(1, Math.round(Math.sqrt(members.length)));
+            /* uniform cell size across this group: the widest/tallest member block */
+            var cellW = 0, cellH = 0, offx = 0;
+            var ext = members.map(function (m) {
+                var e = extent(m);
+                cellW = Math.max(cellW, e.w);
+                cellH = Math.max(cellH, e.h);
+                offx = Math.max(offx, e.offx);
+                return e;
+            });
+            cellW = Math.max(cellW, NODE_W);
+            members.forEach(function (m, i) {
+                var r = Math.floor(i / cols), c = i % cols;
+                /* the member's own top-left so its block sits inside the cell (keep it centred-ish) */
+                var cellLeft = cursorX + c * (cellW + AUTO_GAP_X);
+                var tx = cellLeft + ext[i].offx + (cellW - ext[i].w) / 2;
+                var ty = topY + r * (cellH + AUTO_GAP_Y);
+                S.pins[m.d.mac] = [Math.round(tx - fw.x), Math.round(ty - fw.y)];
+            });
+            cursorX += cols * (cellW + AUTO_GAP_X) + AUTO_GROUP_GAP;
+        });
+        S.drag = saveDrag;
+        S.groupDrag = saveGroupDrag;
     }
 
     /* the arrow keys move the device in focus while arranging (Shift: further) */
@@ -3709,7 +3981,7 @@
             S.view = { x: S.view.x + apVel.x, y: S.view.y + apVel.y, k: S.view.k };
             applyView(false);
             var n = nodeOf(drag.node);
-            if (n && n.parent) {
+            if (n && (n.parent || hwKey(n))) {
                 S.drag = { mac: drag.node, pin: nodePin(n) };
                 if (!dragRaf) { dragRaf = requestAnimationFrame(dragFrame); }
             }
@@ -3723,11 +3995,35 @@
                 return;
             }
             pts[e.pointerId] = { x: e.clientX, y: e.clientY };
-            var tileEl = S.arrange && e.target.closest ? e.target.closest('.usn-tile[data-mac]') : null;
-            var tn = tileEl ? nodeOf(tileEl.getAttribute('data-mac')) : null;
-            if (count() === 1 && tn && tn.parent && S.view) {
+            /* while arranging: a device tile, or the firewall / Internet hardware node, can be dragged */
+            var tn = null, dragKey = '';
+            if (S.arrange && e.target.closest) {
+                var tileEl = e.target.closest('.usn-tile[data-mac]');
+                if (tileEl) {
+                    tn = nodeOf(tileEl.getAttribute('data-mac'));
+                    dragKey = tn && tn.parent ? tn.d.mac : '';
+                } else {
+                    var hwEl = e.target.closest('.usn-n[data-usn-node]');
+                    var id = hwEl ? hwEl.getAttribute('data-usn-node') : '';
+                    if (id === 'fw' || id === 'internet') {
+                        tn = nodeOf(id);
+                        dragKey = tn ? id : '';
+                    }
+                }
+            }
+            /* a group's zone/heading drags all its members together (Part 3) */
+            var grp = S.arrange && e.target.closest ? e.target.closest('[data-usn-zone], [data-usn-group]') : null;
+            if (count() === 1 && grp && S.view && !dragKey) {
+                var gkey = grp.getAttribute('data-usn-zone') || ('group-head:' + grp.getAttribute('data-usn-group'));
+                var members = groupDragMembers(gkey);
+                if (members && members.length) {
+                    drag = { id: e.pointerId, x: e.clientX, y: e.clientY, px: e.clientX, py: e.clientY,
+                        vx0: S.view.x, vy0: S.view.y, moved: false, group: members,
+                        start: groupStartPins(members) };
+                }
+            } else if (count() === 1 && dragKey && S.view) {
                 drag = { id: e.pointerId, x: e.clientX, y: e.clientY, px: e.clientX, py: e.clientY,
-                    vx0: S.view.x, vy0: S.view.y, moved: false, node: tn.d.mac, nx: tn.x, ny: tn.y };
+                    vx0: S.view.x, vy0: S.view.y, moved: false, node: dragKey, nx: tn.x, ny: tn.y };
             } else if (count() === 1) {
                 drag = { id: e.pointerId, x: e.clientX, y: e.clientY, vx: S.view ? S.view.x : 0, vy: S.view ? S.view.y : 0, moved: false };
             } else if (count() === 2) {
@@ -3763,16 +4059,27 @@
             if (!drag.moved) {
                 drag.moved = true;
                 closePop();
-                c.classList.add(drag.node ? 'is-moving' : 'is-panning');
+                c.classList.add(drag.node || drag.group ? 'is-moving' : 'is-panning');
                 try {
                     c.setPointerCapture(e.pointerId);
                 } catch (err) { /* ignore */ }
+            }
+            if (drag.group) {
+                drag.px = e.clientX;
+                drag.py = e.clientY;
+                var gdx = (e.clientX - drag.x) / S.view.k;
+                var gdy = (e.clientY - drag.y) / S.view.k;
+                S.groupDrag = { members: drag.group, start: drag.start, dx: gdx, dy: gdy };
+                if (!dragRaf) {
+                    dragRaf = requestAnimationFrame(dragFrame);
+                }
+                return;
             }
             if (drag.node) {
                 drag.px = e.clientX;
                 drag.py = e.clientY;
                 var n = nodeOf(drag.node);
-                if (n && n.parent) {
+                if (n && (n.parent || hwKey(n))) {
                     /* screen pixels to map pixels (auto-pan compensated); the map is zoomed by k */
                     S.drag = { mac: drag.node, pin: nodePin(n) };
                     if (!dragRaf) {
@@ -3795,7 +4102,17 @@
                 S.suppressClick = true;
                 setTimeout(function () { S.suppressClick = false; }, 0);
             }
-            if (drag && drag.node && S.drag) {
+            if (drag && drag.group && S.groupDrag) {
+                if (dragRaf) {
+                    cancelAnimationFrame(dragRaf);
+                    dragRaf = 0;
+                }
+                commitGroupDrag(S.groupDrag);
+                S.groupDrag = null;
+                c.classList.remove('is-moving');
+                renderMap();
+                arrangeUi();
+            } else if (drag && drag.node && S.drag) {
                 if (dragRaf) {
                     cancelAnimationFrame(dragRaf);
                     dragRaf = 0;

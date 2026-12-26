@@ -150,8 +150,12 @@ class NetworkmapController extends ApiMutableModelControllerBase
         return implode(',', $items);
     }
 
+    /** the two hardware nodes that can also be moved; their position is absolute, not an offset */
+    const LAYOUT_HW = ['fw', 'internet'];
+
     /**
-     * moved devices: mac => [dx, dy] (from the top-left of what they connect through)
+     * moved items: key => [x, y]. A key is a device MAC (offset from what it connects through),
+     * or one of the hardware nodes 'fw' / 'internet' (an absolute position on the map).
      * @param NetworkMap|null $mdl
      */
     private function layoutList($mdl = null)
@@ -165,6 +169,8 @@ class NetworkmapController extends ApiMutableModelControllerBase
                 if ($mac !== null) {
                     $out[$mac] = [(int)$p[6], (int)$p[7]];
                 }
+            } elseif (count($p) === 3 && in_array($p[0], self::LAYOUT_HW, true)) {
+                $out[$p[0]] = [(int)$p[1], (int)$p[2]];
             }
         }
         return $out;
@@ -173,8 +179,9 @@ class NetworkmapController extends ApiMutableModelControllerBase
     private static function layoutText(array $list)
     {
         $items = [];
-        foreach ($list as $mac => $xy) {
-            $mac = self::mac($mac);
+        foreach ($list as $key => $xy) {
+            $isHw = in_array($key, self::LAYOUT_HW, true);
+            $mac = $isHw ? $key : self::mac($key);
             if ($mac === null || !is_array($xy) || count($xy) < 2) {
                 continue;
             }

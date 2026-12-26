@@ -76,7 +76,12 @@
      data-t-group-saved="{{ lang._('Group saved.') }}"
      data-t-group-delete="{{ lang._('Delete group') }}"
      data-t-group-spot="{{ lang._('Show only this group') }}"
-     data-t-clear="{{ lang._('Clear') }}">
+     data-t-clear="{{ lang._('Clear') }}"
+     data-t-device-types="{{ lang._('Device type') }}"
+     data-t-type_client="{{ lang._('Client') }}"
+     data-t-type_iot="{{ lang._('IoT') }}"
+     data-t-type_wap="{{ lang._('Access point') }}"
+     data-t-type_other="{{ lang._('Other') }}">
     <div class="usn-loading"><i class="fa fa-spinner fa-pulse fa-fw"></i></div>
 </div>
 
