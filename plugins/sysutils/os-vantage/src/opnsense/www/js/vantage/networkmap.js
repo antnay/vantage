@@ -3876,9 +3876,22 @@
             totalW += g.blockW;
         });
         totalW += Math.max(0, byGroup.length - 1) * AUTO_GROUP_GAP;
-        /* centre the block under the firewall's centre; keep it on the canvas (never left of PAD) */
-        var fwCx = fw.x + fw.w / 2;
-        var startX = Math.max(PAD, Math.round(fwCx - totalW / 2));
+        /*
+         * Anchor EVERYTHING to one common centre computed from the arranged content — NOT to the
+         * firewall's old (possibly dragged) position. The grid starts at PAD, so its centre is
+         * Cx = PAD + totalW/2; we pin the firewall and the Internet/modem to that same Cx so the
+         * whole tree (internet -> firewall -> grid) reads centred after Fit, regardless of where
+         * the hardware nodes were dragged before. Pinning the firewall also keeps the device pins
+         * (offsets from the firewall) stable, so the grid can't drift on the next render.
+         */
+        var startX = PAD;
+        var Cx = startX + totalW / 2;
+        var inet = L.nodes.filter(function (n) { return n.kind === 'internet'; })[0];
+        var fwX = Math.max(PAD, Math.round(Cx - fw.w / 2));   // clamp here so device offsets match the pin
+        S.pins.fw = [fwX, Math.round(fw.y)];
+        if (inet) {
+            S.pins.internet = [Math.max(PAD, Math.round(Cx - inet.w / 2)), Math.round(inet.y)];
+        }
         /* the first device tier, dropped a little further when a heading band sits above it */
         var topY = rowY(2) + (multi ? AUTO_HEAD_ROOM : 0);
         var cursorX = startX;
@@ -3888,7 +3901,9 @@
                 var cellLeft = cursorX + c * (g.cellW + AUTO_GAP_X);
                 var tx = cellLeft + g.ext[i].offx + (g.cellW - g.ext[i].w) / 2;
                 var ty = topY + r * (g.cellH + AUTO_GAP_Y);
-                S.pins[m.d.mac] = [Math.round(tx - fw.x), Math.round(ty - fw.y)];
+                /* device pins are offsets from the firewall's PINNED position (fwX), so they resolve
+                   to the absolute tx/ty we intend — no dependence on the automatic fw.x */
+                S.pins[m.d.mac] = [Math.round(tx - fwX), Math.round(ty - fw.y)];
             });
             cursorX += g.blockW + AUTO_GROUP_GAP;
         });
