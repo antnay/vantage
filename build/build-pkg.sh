@@ -93,6 +93,9 @@ build_one() {
 		printf 'maintainer: %s\n' "${maintainer:-root@localhost}"
 		printf 'www: %s\n' "${www:-https://opnsense.org}"
 		printf 'prefix: /usr/local\n'
+		# noarch: pure PHP/JS/CSS, so it installs on any FreeBSD version/arch
+		# (lets a CI FreeBSD VM build packages that install on the firewall).
+		printf 'arch: "freebsd:*:*"\n'
 		printf 'categories: [%s]\n' "$category"
 		printf 'licenselogic: single\n'
 		printf 'licenses: [BSD2CLAUSE]\n'

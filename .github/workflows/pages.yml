@@ -1,0 +1,61 @@
+name: Build & publish pkg repo to Pages
+
+# On every push to main: build + sign the plugins in a FreeBSD VM and publish
+# the signed pkg repo to GitHub Pages. The firewall then sees a new version and
+# you install it from System > Firmware — no SSH, no scripts, no version bumps
+# (the version auto-increments from the git commit count).
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # full history so the commit-count version works
+
+      - name: Stamp auto-version and restore the signing key
+        run: |
+          set -eu
+          VER="1.0.$(git rev-list --count HEAD)"
+          sed -i "s/^PLUGIN_VERSION=.*/PLUGIN_VERSION=${VER}/" \
+            plugins/www/os-theme-vantage/Makefile \
+            plugins/sysutils/os-vantage/Makefile
+          mkdir -p repo-keys
+          printf '%s' "${{ secrets.REPO_SIGNING_KEY }}" | base64 -d > repo-keys/repo.key
+          chmod 600 repo-keys/repo.key
+          openssl rsa -in repo-keys/repo.key -pubout -out repo-keys/repo.pub
+          echo "Building version ${VER}"
+
+      - name: Build + sign the repo (FreeBSD)
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "14.2"
+          usesh: true
+          run: |
+            set -e
+            sh build/make-repo.sh
+            cp repo-keys/repo.pub repo/repo.pub   # publish the pubkey alongside the catalog
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: repo
+
+      - id: deploy
+        uses: actions/deploy-pages@v4
