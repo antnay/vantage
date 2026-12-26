@@ -2026,6 +2026,25 @@
         return !!(nav && nav.classList.contains('col-sidebar-left'));
     }
 
+    /*
+     * On tabbed pages (e.g. System > Firmware) OPNsense renders EVERY sub-tab's
+     * sidebar item with class "active" because they share one path and differ
+     * only by #hash — so the whole group lights up. Keep active only on the tab
+     * that matches the current #hash (or the first one when there's no hash).
+     */
+    function fixTabMenu() {
+        var cur = location.pathname;
+        var links = [].slice.call(document.querySelectorAll('a.active')).filter(function (a) {
+            var h = a.getAttribute('href') || '';
+            return h.charAt(0) === '/' && a.pathname === cur;
+        });
+        if (links.length <= 1) {
+            return;
+        }
+        var match = links.filter(function (a) { return a.hash && a.hash === location.hash; })[0] || links[0];
+        links.forEach(function (a) { if (a !== match) { a.classList.remove('active'); } });
+    }
+
     function applyMenuExpanded() {
         var menu = document.getElementById('mainmenu');
         if (!menu) {
@@ -2449,10 +2468,13 @@
             smoothMenu();
             guardMenuClicks();
             applyMenuExpanded();
+            fixTabMenu();
             mountCredit();
             enhanceLogin();
             /* watchShield() removed: no /api/vantage/shield/* endpoint in this fork */
         } catch (e) { /* cosmetic only */ }
+        /* re-fix the sidebar highlight when the active tab changes */
+        window.addEventListener('hashchange', function () { try { fixTabMenu(); } catch (e) { /* noop */ } });
         try {
             mountNet();
         } catch (e) { /* cosmetic only */ }
