@@ -46,7 +46,7 @@ class NetworkmapController extends ApiMutableModelControllerBase
 
     public function searchDeviceAction()
     {
-        return $this->searchBase('devices.device', ['mac', 'name', 'icon', 'parent', 'link', 'port', 'color'], 'mac');
+        return $this->searchBase('devices.device', ['mac', 'name', 'icon', 'parent', 'link', 'port', 'color', 'type'], 'mac');
     }
 
     /**
@@ -108,7 +108,7 @@ class NetworkmapController extends ApiMutableModelControllerBase
     const LAYOUT_FAR = 20000;
 
     /** the label fields Undo may put back */
-    const LABEL_FIELDS = ['name', 'icon', 'parent', 'link', 'port', 'color'];
+    const LABEL_FIELDS = ['name', 'icon', 'parent', 'link', 'port', 'color', 'type'];
 
     private static function mac($v)
     {

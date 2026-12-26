@@ -1,7 +1,7 @@
 <model>
     <mount>//OPNsense/vantage/networkmap</mount>
-    <version>1.6.0</version>
-    <description>Vantage network map device labels (name, icon, connected through, link, port, cable colour) and saved groups</description>
+    <version>1.7.0</version>
+    <description>Vantage network map device labels (name, icon, connected through, link, port, cable colour, type) and saved groups</description>
     <items>
         <devices>
             <device type="ArrayField">
@@ -41,6 +41,11 @@
                     <Mask>/^(|blue|purple|teal|amber|pink|green|red|slate)$/</Mask>
                     <ValidationMessage>Choose one of the cable colours.</ValidationMessage>
                 </color>
+                <!-- the device type the rail filter groups by: empty/auto = auto-detected -->
+                <type type="TextField">
+                    <Mask>/^(|auto|client|iot|wap|other)$/</Mask>
+                    <ValidationMessage>Choose a device type.</ValidationMessage>
+                </type>
             </device>
         </devices>
         <!-- devices the user forgot (one-time visitors): "mac@when", comma separated; one that connects again is shown again -->

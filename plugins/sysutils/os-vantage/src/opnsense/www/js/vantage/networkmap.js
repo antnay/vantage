@@ -577,7 +577,7 @@
                     var mac = normMac(r && r.mac);
                     if (mac) {
                         labels[mac] = { uuid: r.uuid, name: String(r.name || ''), icon: String(r.icon || ''), parent: normMac(r.parent) || '',
-                            link: String(r.link || ''), port: String(r.port || ''), color: String(r.color || '') };
+                            link: String(r.link || ''), port: String(r.port || ''), color: String(r.color || ''), type: String(r.type || '') };
                     }
                 });
                 S.labels = labels;
@@ -947,7 +947,13 @@
     };
     var TYPE_LABELS = { wap: 'Access point', client: 'Client', iot: 'IoT', other: 'Other' };
 
+    var TYPE_VALUES = { client: 1, iot: 1, wap: 1, other: 1 };
+
     function deviceType(d) {
+        var l = S.labels[d.mac];
+        if (l && l.type && l.type !== 'auto' && TYPE_VALUES[l.type]) {
+            return l.type;                 // the operator's manual override
+        }
         if (S.apOf[d.mac]) {
             return 'wap';
         }
@@ -1129,12 +1135,8 @@
             S.pinsDirty = true;
             renderMap();
             arrangeUi();
-            if (!S.arrange) {
-                saveLayout().then(function (ok) {
-                    if (ok) {
-                        toast(t('autoArranged', 'Devices arranged into tidy groups.'), 'info');
-                    }
-                });
+            if (!S.arrange) {               // silent: the operator does not want a toast here
+                saveLayout();
             }
         });
         window.addEventListener('beforeunload', function (e) {
@@ -2213,6 +2215,7 @@
     var HW_HEAD = 54, GW_W = 196, GW_H = HW_HEAD + 80, FW_W = 240, FW_H = HW_HEAD + 90;
     var LANE_GAP = 9;          /* px between the cables running under the firewall */
     var BUS_DROP = 34;         /* how far a parent's wire drops before the horizontal bus */
+    var HEAD_GAP = 46;         /* clear space between a network heading band and its first tile row */
     var ZOOM_MIN = 0.3, ZOOM_MAX = 2;
 
     function parentOf(mac) {
@@ -2561,7 +2564,7 @@
                     var first = slot;
                     g.kids.forEach(function (k) { place(k, depth + 1, n); });
                     var last = slot - 1;
-                    heads.push({ g: g, x: PAD + first * COL, y: rowY(depth + 1) - 42,
+                    heads.push({ g: g, x: PAD + first * COL, y: rowY(depth + 1) - HEAD_GAP,
                         x2: PAD + last * COL + NODE_W, k0: g.kids[0] });
                 });
             } else if (open) {
@@ -2740,11 +2743,14 @@
                 }
                 return false;
             });
-            var still = mine.filter(function (n) { return !n.moved && n.depth === (hd.k0 ? hd.k0.depth : n.depth); });
+            var depth = hd.k0 ? hd.k0.depth : 0;
+            var still = mine.filter(function (n) { return !n.moved && n.depth === depth; });
             var use = still.length ? still : mine;
             if (use.length) {
                 hd.x = Math.min.apply(null, use.map(function (n) { return n.x; }));
                 hd.x2 = Math.max.apply(null, use.map(function (n) { return n.x + n.w; }));
+                /* the band floats a comfortable gap above the first row of its members */
+                hd.y = Math.min.apply(null, use.map(function (n) { return n.y; })) - HEAD_GAP;
             }
         });
     }
@@ -3810,9 +3816,10 @@
      * switch with its devices stays together. We only pin the top-level members; everything under
      * them rides along. Members with a subtree get a taller grid cell so rows never collide.
      */
-    var AUTO_GAP_X = 40;      /* space between grid columns, on top of the node width */
-    var AUTO_GAP_Y = 40;      /* space between grid rows, on top of the cell height */
-    var AUTO_GROUP_GAP = 72;  /* space between one group's block and the next */
+    var AUTO_GAP_X = 44;      /* space between grid columns, on top of the node width */
+    var AUTO_GAP_Y = 78;      /* space between grid rows: room for a tile's two stat lines */
+    var AUTO_GROUP_GAP = 80;  /* space between one group's block and the next */
+    var AUTO_HEAD_ROOM = 20;  /* extra drop below the group heading band before the first row */
 
     function autoArrange() {
         S.pins = {};
@@ -3851,30 +3858,39 @@
             }
             seen[gk].members.push(n);
         });
-        var topY = rowY(2);                       // the first device tier, below the firewall lanes
-        var cursorX = PAD;
+        /* pass 1: size each group (cols, cell size, extents) and the total block width, so the
+           whole row of groups can be CENTRED under the firewall rather than pinned to the left */
+        var multi = byGroup.length > 1;
+        var totalW = 0;
         byGroup.forEach(function (g) {
-            var members = g.members;
-            var cols = Math.max(1, Math.round(Math.sqrt(members.length)));
-            /* uniform cell size across this group: the widest/tallest member block */
-            var cellW = 0, cellH = 0, offx = 0;
-            var ext = members.map(function (m) {
+            g.cols = Math.max(1, Math.round(Math.sqrt(g.members.length)));
+            g.cellW = NODE_W;
+            g.cellH = 0;
+            g.ext = g.members.map(function (m) {
                 var e = extent(m);
-                cellW = Math.max(cellW, e.w);
-                cellH = Math.max(cellH, e.h);
-                offx = Math.max(offx, e.offx);
+                g.cellW = Math.max(g.cellW, e.w);
+                g.cellH = Math.max(g.cellH, e.h);
                 return e;
             });
-            cellW = Math.max(cellW, NODE_W);
-            members.forEach(function (m, i) {
-                var r = Math.floor(i / cols), c = i % cols;
-                /* the member's own top-left so its block sits inside the cell (keep it centred-ish) */
-                var cellLeft = cursorX + c * (cellW + AUTO_GAP_X);
-                var tx = cellLeft + ext[i].offx + (cellW - ext[i].w) / 2;
-                var ty = topY + r * (cellH + AUTO_GAP_Y);
+            g.blockW = g.cols * g.cellW + (g.cols - 1) * AUTO_GAP_X;
+            totalW += g.blockW;
+        });
+        totalW += Math.max(0, byGroup.length - 1) * AUTO_GROUP_GAP;
+        /* centre the block under the firewall's centre; keep it on the canvas (never left of PAD) */
+        var fwCx = fw.x + fw.w / 2;
+        var startX = Math.max(PAD, Math.round(fwCx - totalW / 2));
+        /* the first device tier, dropped a little further when a heading band sits above it */
+        var topY = rowY(2) + (multi ? AUTO_HEAD_ROOM : 0);
+        var cursorX = startX;
+        byGroup.forEach(function (g) {
+            g.members.forEach(function (m, i) {
+                var r = Math.floor(i / g.cols), c = i % g.cols;
+                var cellLeft = cursorX + c * (g.cellW + AUTO_GAP_X);
+                var tx = cellLeft + g.ext[i].offx + (g.cellW - g.ext[i].w) / 2;
+                var ty = topY + r * (g.cellH + AUTO_GAP_Y);
                 S.pins[m.d.mac] = [Math.round(tx - fw.x), Math.round(ty - fw.y)];
             });
-            cursorX += cols * (cellW + AUTO_GAP_X) + AUTO_GROUP_GAP;
+            cursorX += g.blockW + AUTO_GROUP_GAP;
         });
         S.drag = saveDrag;
         S.groupDrag = saveGroupDrag;
@@ -4672,6 +4688,7 @@
             '<input id="usn-name" type="text" class="form-control" maxlength="64" autocomplete="off" value="' + esc(l && l.name ? l.name : '') +
             '" placeholder="' + esc(d.hostname || d.vendor || d.ips[0] || d.mac) + '"></div>' +
             '<div class="form-group"><label>' + esc(t('icon', 'Icon')) + '</label><div class="usn-icon-grid">' + icons + '</div></div>' +
+            typeSelect(d) +
             viaHtml(d, net) + portSelect(d) +
             '<div class="form-group"><label>' + esc(t('link', 'Connection')) + '</label><div class="usn-seg" role="radiogroup">' + seg + '</div>' +
             '<small class="usn-hint">' + esc(t('linkHint', 'How its wire is drawn. Under an access point it is Wi-Fi, under a switch a cable, otherwise "through the network".')) + '</small></div>' +
@@ -4679,6 +4696,21 @@
             '<div class="usn-p-actions">' +
             (l && (l.name || l.icon) ? '<button type="button" class="btn btn-default" data-usn-act="reset">' + esc(t('reset', 'Reset name and icon')) + '</button>' : '') +
             '<button type="button" class="btn btn-primary" data-usn-act="save">' + esc(t('save', 'Save')) + '</button></div></div>';
+    }
+
+    /* the device type the rail filter groups by: Auto (detected) or a manual override */
+    function typeSelect(d) {
+        var l = S.labels[d.mac];
+        var set = l && l.type && TYPE_VALUES[l.type] ? l.type : '';
+        var auto = S.apOf[d.mac] ? 'wap' : (TYPE_OF_ICON[iconKey(d)] || 'other');
+        var opts = [['', t('typeAuto', 'Auto') + ' (' + t('type_' + auto, TYPE_LABELS[auto]) + ')'],
+            ['client', t('type_client', TYPE_LABELS.client)], ['iot', t('type_iot', TYPE_LABELS.iot)],
+            ['wap', t('type_wap', TYPE_LABELS.wap)], ['other', t('type_other', TYPE_LABELS.other)]];
+        return '<div class="form-group"><label for="usn-type">' + esc(t('deviceType', 'Type')) + '</label>' +
+            '<select id="usn-type" class="form-control">' + opts.map(function (o) {
+                return '<option value="' + esc(o[0]) + '"' + (set === o[0] ? ' selected' : '') + '>' + esc(o[1]) + '</option>';
+            }).join('') + '</select>' +
+            '<small class="usn-hint">' + esc(t('typeHint', 'Used by the Device type filter in the left panel. Auto detects it from the device.')) + '</small></div>';
     }
 
     /* which of the firewall's ports its cable is in (for what plugs straight into it) */
@@ -5026,17 +5058,17 @@
     function putLabel(mac, patch) {
         var l = S.labels[mac];
         var next = { name: l ? l.name : '', icon: l ? l.icon : '', parent: l ? (l.parent || '') : '', link: l ? (l.link || '') : '',
-            port: l ? (l.port || '') : '', color: l ? (l.color || '') : '' };
+            port: l ? (l.port || '') : '', color: l ? (l.color || '') : '', type: l ? (l.type || '') : '' };
         Object.keys(patch).forEach(function (k) {
             next[k] = patch[k];
         });
         var req;
-        var empty = !next.name && !next.icon && !next.parent && !next.link && !next.port && !next.color;
+        var empty = !next.name && !next.icon && !next.parent && !next.link && !next.port && !next.color && !next.type;
         if (empty) {
             req = l ? postJson('/api/vantage/networkmap/del_device/' + encodeURIComponent(l.uuid), {}) :
                 Promise.resolve({ result: 'deleted' });
         } else {
-            var body = { device: { mac: mac, name: next.name, icon: next.icon, parent: next.parent, link: next.link, port: next.port, color: next.color } };
+            var body = { device: { mac: mac, name: next.name, icon: next.icon, parent: next.parent, link: next.link, port: next.port, color: next.color, type: next.type } };
             req = l ? postJson('/api/vantage/networkmap/set_device/' + encodeURIComponent(l.uuid), body) :
                 postJson('/api/vantage/networkmap/add_device', body);
         }
@@ -5054,7 +5086,7 @@
                     delete S.labels[mac];
                 } else {
                     S.labels[mac] = { uuid: res.uuid || (l && l.uuid) || '', name: next.name, icon: next.icon, parent: next.parent, link: next.link,
-                        port: next.port, color: next.color };
+                        port: next.port, color: next.color, type: next.type };
                 }
             }
             return res;
@@ -5099,6 +5131,10 @@
             var pt = p.querySelector('#usn-port');
             if (pt) {
                 own.port = own.parent ? '' : pt.value;   // a port only for what plugs into the firewall
+            }
+            var ty = p.querySelector('#usn-type');
+            if (ty) {
+                own.type = ty.value === 'auto' ? '' : ty.value;   // auto = keep detection
             }
             /* devices ticked (or unticked) under "connected through this" */
             p.querySelectorAll('.usn-through-list input[type="checkbox"]').forEach(function (cb) {
@@ -5148,7 +5184,7 @@
                             var m = normMac(r && r.mac);
                             if (m) {
                                 labels[m] = { uuid: r.uuid, name: String(r.name || ''), icon: String(r.icon || ''),
-                                    parent: normMac(r.parent) || '', link: String(r.link || ''), port: String(r.port || ''), color: String(r.color || '') };
+                                    parent: normMac(r.parent) || '', link: String(r.link || ''), port: String(r.port || ''), color: String(r.color || ''), type: String(r.type || '') };
                             }
                         });
                         S.labels = labels;
