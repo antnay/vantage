@@ -1,0 +1,23 @@
+# refresh the GUI: asset cache key (cache_safe() keys off index.php mtime),
+# menu and privilege caches (new Lobby pages)
+rm -f /var/lib/php/tmp/opnsense_menu_cache.xml /var/lib/php/tmp/opnsense_acl_cache.json
+if [ -f /usr/local/opnsense/www/index.php ]; then
+	touch /usr/local/opnsense/www/index.php
+fi
+
+# register the NetworkMap model's config schema (so custom device names/icons/
+# layout persist), as an OPNsense plugin package normally does
+if [ -x /usr/local/bin/php ] && [ -f /usr/local/opnsense/mvc/script/run_migrations.php ]; then
+	/usr/local/bin/php /usr/local/opnsense/mvc/script/run_migrations.php OPNsense/Vantage >/dev/null 2>&1 || true
+fi
+
+# load the configd actions (trafficmap/networkmap/internet)
+service configd restart >/dev/null 2>&1 || true
+
+# schedule the Traffic Map history, Internet health and daily IP-database jobs
+if /usr/local/opnsense/scripts/vantage/setup_cron.php install >/dev/null 2>&1; then
+	configctl cron restart >/dev/null 2>&1 || true
+fi
+
+# first IP-to-country database download, in the background (~40 MB on disk)
+[ -f /var/db/vantage/meta.json ] || configctl -dq vantage geoip update >/dev/null 2>&1 || true

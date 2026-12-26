@@ -1,0 +1,102 @@
+// ===========================================================================
+// Vantage — fixes for individual core pages and generic overflow guards
+// (found by tests/harness/audit_layout.py over every core page)
+// ===========================================================================
+
+// rows nested directly in cards / tab panes: the card already pads, so the
+// row's negative gutter would stick out of it
+.content-box > .row,
+.tab-content > .tab-pane > .row {
+  margin-left: 0;
+  margin-right: 0;
+}
+
+// plain tables (Top talkers, Network Insight, DNS overview ...): long values
+// such as ISO timestamps may break, so a table never pushes the page wider
+// than the window (overflow-wrap: anywhere also lowers the min-content width,
+// which is what auto table layout sizes columns by)
+.content-box table.table:not(.tabulator-table) > tbody > tr > td,
+.content-box table.table:not(.tabulator-table) > thead > tr > th {
+  overflow-wrap: anywhere;
+}
+
+// bare text inputs in such tables (filter rows) take their cell's width
+// instead of their intrinsic ~180px, so the row can shrink with the window
+.content-box table.table:not(.tabulator-table) td > input[type="text"]:not([size]) {
+  width: 100%;
+  min-width: 64px;
+}
+
+// plain wide tables scroll inside their card on small screens instead of
+// widening the page
+@media (max-width: 767px) {
+  .content-box table.table:not(.opnsense_standard_table_form):not(.tabulator-table):not(:has(> tbody > tr[id^="row_"])) {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+}
+
+// Firewall: Log Files: Live View — core's filter bar never wraps above 800px
+.filters-bar {
+  flex-wrap: wrap;
+  row-gap: 12px;
+  min-height: 0 !important;
+
+  > * { min-width: 0; max-width: 100%; }
+}
+.filters-wrap {
+  flex-wrap: wrap;
+  > input, > .form-control, > select { max-width: 100%; }
+}
+.filters-middle { flex-wrap: wrap; }
+@media (max-width: 1199px) {
+  .filters-middle, .filters-right { margin-left: 0 !important; }
+}
+.filters-right { min-width: 0 !important; }
+
+// select boxes in grid toolbars and filter bars (interface / category / page
+// size / history ...): core gives some a fixed width that cuts the selected
+// value off — size them to their content instead, never wider than the bar
+.btn-group > .bootstrap-select,
+.actionBar .bootstrap-select,
+.filters-wrap .bootstrap-select,
+.bootstrap-select[style*="width: 100px"],
+.bootstrap-select[style*="width: 200px"] {
+  width: auto !important;
+  min-width: 96px;
+  max-width: 100%;
+}
+.bootstrap-select > .dropdown-toggle { padding-right: 28px; }
+// …and their button is as wide as the value it shows (bounded by the row)
+html .btn-group > .bootstrap-select:not(.input-group-btn) > .dropdown-toggle,
+html .actionBar .bootstrap-select:not(.input-group-btn) > .dropdown-toggle,
+html .filters-wrap .bootstrap-select:not(.input-group-btn) > .dropdown-toggle {
+  width: max-content;
+  min-width: 100%;
+  max-width: 100%;
+}
+// a toolbar row does not squeeze a dropdown below the width of its value
+.actionBar > .btn-group:has(> .bootstrap-select) { flex: 0 0 auto; }
+// several dropdowns in one toolbar group (Aliases: Filter type + Categories):
+// each as wide as its value, with a little air between them
+html .actionBar .btn-group > .bootstrap-select { flex: 0 0 auto; }
+html .actionBar .btn-group > .bootstrap-select + .bootstrap-select { margin-left: 8px; }
+// Firewall > Rules: the page's own style fixes the interface / category
+// filters at a shrinkable 150px, which cuts "Nothing selected" — size them
+// to their value instead (phones keep core's full-width rule)
+@media (min-width: 768px) {
+  html #interface_select_container,
+  html #type_filter_container { flex: 0 0 auto; min-width: 150px; }
+  // the grid's action buttons stay one group on one line; the search box
+  // is the part of the toolbar that gives way
+  html .bootgrid-header .actionBar > .actions { flex: 0 0 auto; }
+  html .bootgrid-header .actionBar > .actions .btn-group { flex-wrap: nowrap; }
+  html .bootgrid-header .actionBar > .search { flex: 1 1 160px; min-width: 160px; }
+}
+
+// Bootstrap 3 draws a focus ring on links after a mouse click too (e.g. the
+// "full help" switch stayed ringed): keep it for keyboard focus only
+a:focus:not(:focus-visible),
+.btn:focus:not(:focus-visible) { outline: 0; }

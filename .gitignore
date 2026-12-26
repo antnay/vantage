@@ -1,0 +1,8 @@
+node_modules/
+*.pkg
+*.txz
+dist/
+repo/
+repo-keys/
+.DS_Store
+/*.png

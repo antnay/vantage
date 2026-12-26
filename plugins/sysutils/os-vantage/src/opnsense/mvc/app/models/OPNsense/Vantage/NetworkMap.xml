@@ -1,0 +1,63 @@
+<model>
+    <mount>//OPNsense/vantage/networkmap</mount>
+    <version>1.6.0</version>
+    <description>Vantage network map device labels (name, icon, connected through, link, port, cable colour) and saved groups</description>
+    <items>
+        <devices>
+            <device type="ArrayField">
+                <mac type="MacAddressField">
+                    <Required>Y</Required>
+                    <Constraints>
+                        <check001>
+                            <type>UniqueConstraint</type>
+                            <ValidationMessage>This device already has a label.</ValidationMessage>
+                        </check001>
+                    </Constraints>
+                </mac>
+                <name type="TextField">
+                    <Mask>/^[^\x00-\x1f\x7f&lt;&gt;]{0,64}$/u</Mask>
+                    <ValidationMessage>Use up to 64 characters (no &lt; or &gt;).</ValidationMessage>
+                </name>
+                <icon type="TextField">
+                    <Mask>/^(|auto|laptop|desktop|mobile|tablet|tv|game|server|nas|printer|camera|ap|switch|router|iot|speaker|watch|car|other)$/</Mask>
+                    <ValidationMessage>Unknown icon.</ValidationMessage>
+                </icon>
+                <!-- what it is connected through (an access point, a switch...): drawn as its parent -->
+                <parent type="MacAddressField">
+                    <ValidationMessage>Choose a device from this network.</ValidationMessage>
+                </parent>
+                <!-- how its wire is drawn: empty = guessed (Wi-Fi under an access point, cable under a switch) -->
+                <link type="TextField">
+                    <Mask>/^(|cable|wifi)$/</Mask>
+                    <ValidationMessage>Choose cable or Wi-Fi.</ValidationMessage>
+                </link>
+                <!-- which of the firewall's ports its cable is in (igc1...): empty = detected -->
+                <port type="TextField">
+                    <Mask>/^(|[a-z][a-z0-9_]{0,14}[0-9])$/</Mask>
+                    <ValidationMessage>Choose one of the firewall's ports.</ValidationMessage>
+                </port>
+                <!-- its cable's colour on the map: empty = its port's colour -->
+                <color type="TextField">
+                    <Mask>/^(|blue|purple|teal|amber|pink|green|red|slate)$/</Mask>
+                    <ValidationMessage>Choose one of the cable colours.</ValidationMessage>
+                </color>
+            </device>
+        </devices>
+        <!-- devices the user forgot (one-time visitors): "mac@when", comma separated; one that connects again is shown again -->
+        <forgotten type="TextField">
+            <Mask>/^(([0-9a-f]{2}:){5}[0-9a-f]{2}@[0-9]{1,10}(,([0-9a-f]{2}:){5}[0-9a-f]{2}@[0-9]{1,10})*)?$/</Mask>
+            <ValidationMessage>Forgotten devices are MAC addresses.</ValidationMessage>
+        </forgotten>
+        <!-- the arrangement: devices moved by hand, "mac:dx:dy" (from what they connect through), comma separated -->
+        <layout type="TextField">
+            <Mask>/^(([0-9a-f]{2}:){5}[0-9a-f]{2}:-?[0-9]{1,5}:-?[0-9]{1,5}(,([0-9a-f]{2}:){5}[0-9a-f]{2}:-?[0-9]{1,5}:-?[0-9]{1,5})*)?$/</Mask>
+            <ValidationMessage>The map layout holds MAC addresses and positions.</ValidationMessage>
+        </layout>
+        <!-- saved named groups: "name~color~mac|mac|..." per group, groups separated by ";;".
+             name: up to 48 chars without the separators; colour: a cable colour; members: MAC addresses -->
+        <groups type="TextField">
+            <Mask><![CDATA[/^([^~;|\x00-\x1f]{1,48}~(blue|purple|teal|amber|pink|green|red|slate)~([0-9a-f]{2}:){5}[0-9a-f]{2}(\|([0-9a-f]{2}:){5}[0-9a-f]{2})*(;;[^~;|\x00-\x1f]{1,48}~(blue|purple|teal|amber|pink|green|red|slate)~([0-9a-f]{2}:){5}[0-9a-f]{2}(\|([0-9a-f]{2}:){5}[0-9a-f]{2})*)*)?$/]]></Mask>
+            <ValidationMessage>Saved groups hold a name, a colour and member MAC addresses.</ValidationMessage>
+        </groups>
+    </items>
+</model>

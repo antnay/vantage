@@ -1,0 +1,10 @@
+<menu>
+    <Lobby>
+        <NetworkMap VisibleName="Network Map" order="1" url="/ui/vantage/networkmap" cssClass="fa fa-sitemap fa-fw">
+            <item url="/ui/vantage/networkmap/*" visibility="hidden"/>
+        </NetworkMap>
+        <TrafficMap VisibleName="Traffic Map" order="2" url="/ui/vantage/trafficmap" cssClass="fa fa-earth-americas fa-fw">
+            <item url="/ui/vantage/trafficmap/*" visibility="hidden"/>
+        </TrafficMap>
+    </Lobby>
+</menu>

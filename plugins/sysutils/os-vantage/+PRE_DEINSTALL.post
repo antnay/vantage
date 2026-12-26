@@ -1,0 +1,4 @@
+# remove the scheduled jobs while their helper still exists
+if [ -x /usr/local/opnsense/scripts/vantage/setup_cron.php ]; then
+	/usr/local/opnsense/scripts/vantage/setup_cron.php remove >/dev/null 2>&1 && configctl cron restart >/dev/null 2>&1
+fi

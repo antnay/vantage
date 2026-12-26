@@ -1,0 +1,725 @@
+// ===========================================================================
+// Vantage — application shell: top bar, content frame, page header, footer
+//
+// The markup is OPNsense core's (layouts/default.volt and the legacy
+// head.inc/fbegin.inc). Layout is adjusted with CSS only so core scripts such
+// as opnsense_theme.js (sidebar collapse) keep working unchanged.
+// ===========================================================================
+
+$us-sm: 768px;
+$us-md: 992px;
+$us-lg: 1200px;
+
+// ------------------------------------------------------------------ top bar
+.page-head {
+  height: var(--us-top-h);
+  background: var(--us-topbar);   // opaque: a backdrop blur repaints under the bar on every scroll frame
+  box-shadow: inset 0 -1px 0 var(--us-line);
+
+  .navbar {
+    min-height: var(--us-top-h);
+    height: var(--us-top-h);
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+
+  .navbar > .container-fluid {
+    display: flex;
+    align-items: center;
+    height: 100%;
+    padding: 0;
+
+    &::before, &::after { display: none; }
+  }
+
+  // brand block — continues the sidebar, in its colours
+  .navbar-header {
+    display: flex;
+    align-items: center;
+    flex: 0 0 auto;
+    height: 100%;
+    margin: 0 !important;
+    padding: 0 12px 0 16px;
+    background: var(--us-side);
+    box-shadow: inset -1px 0 0 var(--us-side-line);
+    float: none;
+
+    &::before, &::after { display: none; }
+  }
+
+  .navbar-brand {
+    display: flex;
+    align-items: center;
+    height: 100%;
+    margin: 0 !important;
+    padding: 0 !important;
+    float: none;
+
+    img.brand-logo,
+    img.brand-icon {
+      height: 36px;
+      width: auto;
+      max-width: none;
+    }
+  }
+
+  // mobile menu toggler
+  .navbar-toggle {
+    margin: 0 0 0 auto;
+    padding: 9px 8px;
+    border: 0;
+    border-radius: var(--us-radius-sm);
+    background: transparent;
+
+    .icon-bar { background-color: var(--us-side-text); width: 20px; }
+    &:hover, &:focus { background: var(--us-side-hover); }
+  }
+
+  // sidebar collapse button (shown by core opnsense_theme.js on wide screens)
+  button.toggle-sidebar {
+    flex: 0 0 auto;
+    float: none;
+    width: 32px;
+    height: 32px;
+    margin: 0 0 0 12px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--us-radius-sm);
+    background: transparent;
+    color: var(--us-text-3);
+    font-size: 13px;
+    line-height: 32px;
+    text-align: center;
+    cursor: pointer;
+
+    &:hover { background: var(--us-surface-3); color: var(--us-heading); }
+    &:focus-visible { outline: 2px solid var(--us-accent); outline-offset: 0; }
+  }
+
+  // right-hand tools
+  .navbar-collapse {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 0 16px 0 8px;
+    border: 0;
+    box-shadow: none;
+
+    &::before, &::after { display: none; }
+  }
+
+  .navbar-nav.navbar-right {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    float: none !important;
+    margin: 0;
+
+    &::before, &::after { display: none; }
+    > li { float: none; }
+  }
+
+  .navbar-text {
+    margin: 0;
+    float: none;
+    color: var(--us-text-2);
+    font-size: 13px;
+  }
+
+  #menu_messages .navbar-text {
+    display: inline-block;
+    max-width: 260px;
+    padding: 0 6px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    vertical-align: middle;
+  }
+
+  // system status dot -> small round button
+  #system_status {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    font-size: 11px;
+    transition: background-color .15s;
+
+    &:hover { background: var(--us-surface-3); }
+  }
+
+  // menu search
+  .navbar-form {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    box-shadow: none;
+
+    .input-group { display: flex; align-items: stretch; }
+
+    .input-group-addon {
+      display: flex;
+      align-items: center;
+      width: auto;
+      height: 34px;
+      padding: 0 4px 0 12px;
+      border: 1px solid var(--us-input-border);
+      border-right: 0;
+      border-radius: 999px 0 0 999px;
+      background: var(--us-input-bg);
+      color: var(--us-text-3);
+      font-size: 12px;
+    }
+
+    .form-control {
+      height: 34px;
+      max-width: calc(100vw - var(--us-rail-w) - 260px);
+      padding-left: 6px;
+      border-left: 0;
+      border-radius: 0 999px 999px 0;
+      box-shadow: none;
+      transition: width .2s var(--us-ease);
+    }
+
+    .input-group:focus-within .input-group-addon,
+    .input-group:focus-within .form-control {
+      border-color: var(--us-accent);
+    }
+    .input-group:focus-within {
+      border-radius: 999px;
+      box-shadow: 0 0 0 3px var(--us-accent-soft);
+    }
+  }
+
+  // menu search results (bootstrap3-typeahead)
+  .typeahead.dropdown-menu {
+    max-height: 60vh;
+    overflow-y: auto;
+  }
+}
+
+@media (max-width: ($us-md - 1)) {
+  .page-head #menu_messages { display: none; }
+}
+
+// phones: the whole bar is dark, brand + toggler only (core hides the rest)
+@media (max-width: ($us-sm - 1)) {
+  .page-head {
+    background: var(--us-side);
+    box-shadow: inset 0 -1px 0 var(--us-side-line);
+
+    .navbar-header {
+      flex: 1 1 auto;
+      width: 100%;
+      padding: 0 8px 0 14px;
+    }
+    .navbar-brand img.brand-icon { height: 34px; }
+  }
+}
+
+// wide screens: brand block matches the rail width
+@media (min-width: $us-sm) {
+  .page-head .navbar-header {
+    width: var(--us-rail-w);
+  }
+  // collapsed rail (core opnsense_theme.js adds .col-sidebar-left to #navigation;
+  // theme.js mirrors it as html.us-rail-collapsed — cheaper than body:has())
+  html.us-rail-collapsed .page-head .navbar-header {
+    width: var(--us-rail-w-min);
+    justify-content: center;
+    padding: 0;
+  }
+}
+
+// ------------------------------------------------------------ content frame
+.page-content {
+  background: var(--us-bg);
+  padding-top: var(--us-top-h);
+}
+
+@media (min-width: $us-sm) {
+  // fixed-width rail instead of the 25% / 16.7% Bootstrap columns
+  #navigation.page-side.col-sm-3:not(.col-sidebar-left) {
+    width: var(--us-rail-w);
+  }
+  main.page-content.col-sm-9.col-sm-push-3 {
+    left: var(--us-rail-w);
+    width: calc(100% - var(--us-rail-w));
+  }
+}
+
+@media (min-width: $us-lg) {
+  #navigation.page-side.col-lg-2:not(.col-sidebar-left) {
+    width: var(--us-rail-w);
+  }
+  main.page-content.col-lg-10.col-lg-push-2 {
+    left: var(--us-rail-w);
+    width: calc(100% - var(--us-rail-w));
+  }
+}
+
+// collapsed rail: core sets padding-left: 90px (70px rail + 20px); the
+// +15px offsets the negative margin of the .row inside <main>
+main.page-content.col-lg-12 {
+  padding-left: calc(var(--us-rail-w-min) + 15px);
+}
+
+// ------------------------------------------------------------- page header
+.page-content-head {
+  background: transparent;
+  border: 0;
+  padding: 22px 0 12px;
+
+  > .container-fluid {
+    padding-left: 24px;
+    padding-right: 24px;
+  }
+
+  .list-inline {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 16px;
+    margin: 0;
+
+    > li { padding: 0; }
+    > li:first-child { flex: 1 1 auto; min-width: 0; }
+  }
+
+  h1 {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0;
+    font-size: 22px;
+    font-weight: 600;
+    line-height: 1.25;
+    letter-spacing: -.01em;
+    color: var(--us-heading);
+    &:focus { outline: none; }
+  }
+
+  // favourites star (opnsense_favorites.js)
+  .menu-favorite-star {
+    font-size: 15px;
+    color: var(--us-text-3);
+    cursor: pointer;
+    transition: color .15s, transform .15s;
+
+    &:hover { color: var(--us-warn); transform: scale(1.12); }
+    &.fa-star { color: var(--us-warn); }
+  }
+
+  // service controls (start / stop / restart)
+  .btn-group-container {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    float: none !important;
+
+    form { display: flex; align-items: center; gap: 6px; margin: 0; }
+    .btn, .label-opnsense { margin: 0; }
+  }
+}
+
+.page-content-main {
+  background: transparent;
+  padding: 4px 0 88px;
+
+  > .container-fluid {
+    padding-left: 24px;
+    padding-right: 24px;
+  }
+}
+
+// ------------------------------------------------------------------- footer
+.page-foot {
+  padding: 9px 0;
+  border-top: 1px solid var(--us-line);
+  background: var(--us-bg);
+  color: var(--us-text-3);
+  font-size: 12px;
+
+  > .container-fluid { padding-left: 24px; padding-right: 24px; }
+
+  a {
+    color: var(--us-text-2);
+    &:hover { color: var(--us-accent); }
+  }
+}
+
+// --------------------------------------------- Internet status (theme.js)
+// a pill, "Status: Online": green while a gateway is up · amber (Unstable): the best one
+// loses packets or is slow · red (Offline): none is up
+.us-net-item { display: inline-flex; align-items: center; list-style: none; }
+.us-net-item[hidden] { display: none !important; }
+.us-net {
+  display: inline-flex !important;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  margin: 0 4px;
+  padding: 0 12px 0 11px !important;
+  border: 1px solid var(--us-line);
+  border-radius: 15px;
+  background: var(--us-surface-2);
+  color: var(--us-text-2) !important;
+  font-size: 12.5px;
+  line-height: 1;
+  white-space: nowrap;
+  text-decoration: none !important;
+  transition: background-color .15s, border-color .15s;
+  &:hover, &:focus-visible { background: var(--us-surface-3); outline: none; }
+  &:focus-visible { box-shadow: 0 0 0 2px var(--us-accent); }
+}
+.us-net-word { font-weight: 600; }
+.us-net.is-up { border-color: var(--us-ok-soft); background: var(--us-ok-soft); .us-net-word { color: color-mix(in srgb, var(--us-ok) 72%, var(--us-text)); } }
+.us-net.is-warn { border-color: var(--us-warn-soft); background: var(--us-warn-soft); .us-net-word { color: color-mix(in srgb, var(--us-warn) 72%, var(--us-text)); } }
+.us-net.is-down { border-color: var(--us-crit-soft); background: var(--us-crit-soft); .us-net-word { color: color-mix(in srgb, var(--us-crit) 80%, var(--us-text)); } }
+.us-net-dot {
+  position: relative;
+  display: block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--us-text-3);
+  &::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    background: inherit;
+    opacity: 0;
+  }
+}
+.us-net.is-up .us-net-dot { background: var(--us-ok); box-shadow: 0 0 0 3px var(--us-ok-soft); }
+.us-net.is-up .us-net-dot::after { animation: us-net-pulse 2.4s cubic-bezier(.2, 0, 0, 1) infinite; }
+.us-net.is-warn .us-net-dot { background: var(--us-warn); box-shadow: 0 0 0 3px var(--us-warn-soft); }
+.us-net.is-down .us-net-dot { background: var(--us-crit); box-shadow: 0 0 0 3px var(--us-crit-soft); }
+.us-net.is-down .us-net-dot::after { animation: us-net-pulse 1.2s cubic-bezier(.2, 0, 0, 1) infinite; }
+@keyframes us-net-pulse {
+  0% { opacity: .55; transform: scale(1); }
+  100% { opacity: 0; transform: scale(2.8); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .us-net .us-net-dot::after { animation: none !important; }
+}
+// phones: in the dark bar, before the appearance button; just the dot and the word
+.navbar-header .us-net { height: 28px; padding: 0 10px 0 9px !important; gap: 6px; font-size: 12px; }
+.navbar-header .us-net-key { display: none; }
+.navbar-header .us-net-item {
+  margin-left: auto;
+  + .us-appearance { margin-left: 2px; }
+  .us-net:hover { background: var(--us-side-hover); }
+}
+
+// --------------------------------------------- dev logs recording pill (theme.js)
+.us-devlog-pill {
+  display: inline-flex !important;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  margin: 0 4px;
+  padding: 0 12px 0 11px !important;
+  border: 1px solid var(--us-crit-soft);
+  border-radius: 15px;
+  background: var(--us-crit-soft);
+  color: var(--us-text-2) !important;
+  font-size: 12.5px;
+  line-height: 1;
+  white-space: nowrap;
+  text-decoration: none !important;
+  b { font-weight: 600; color: color-mix(in srgb, var(--us-crit) 80%, var(--us-text)); }
+  &:hover, &:focus-visible { border-color: color-mix(in srgb, var(--us-crit) 45%, transparent); outline: none; }
+  &:focus-visible { box-shadow: 0 0 0 2px var(--us-accent); }
+}
+.us-devlog-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--us-crit);
+  animation: us-devlog-rec 1.6s ease-in-out infinite;
+}
+@keyframes us-devlog-rec { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .us-devlog-dot { animation: none; } }
+@media (max-width: 991px) { .us-devlog-left { display: none; } }
+.us-devlog-item[hidden] { display: none !important; }
+@media (max-width: 767px) { .us-devlog-item { display: none !important; } }
+.us-devlog-mini {
+  display: none;
+  align-items: center;
+  gap: 5px;
+  float: right;
+  height: 26px;
+  margin: 12px 6px 0 0;
+  padding: 0 9px;
+  border-radius: 13px;
+  background: var(--us-crit-soft);
+  color: color-mix(in srgb, var(--us-crit) 80%, var(--us-text)) !important;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .04em;
+  text-decoration: none !important;
+  .us-devlog-dot { width: 7px; height: 7px; }
+}
+@media (max-width: 767px) { .us-devlog-mini:not([hidden]) { display: inline-flex; } }
+
+// --------------------------------------------- appearance menu (theme.js)
+.us-appearance {
+  position: relative;
+  display: inline-flex;
+}
+
+.us-appearance-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--us-text-2);
+  cursor: pointer;
+
+  svg { width: 19px; height: 19px; display: block; }
+  &:hover, &[aria-expanded="true"] { background: var(--us-surface-3); color: var(--us-heading); }
+}
+
+.us-appearance-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 1060;
+  width: 232px;
+  padding: 10px;
+  border: 1px solid var(--us-line);
+  border-radius: var(--us-radius);
+  background: var(--us-surface);
+  box-shadow: var(--us-shadow-pop);
+  color: var(--us-text);
+  text-align: left;
+
+  &[hidden] { display: none; }
+}
+
+.us-appearance-title {
+  margin: 2px 4px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: var(--us-text-3);
+}
+
+.us-appearance-modes {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin-bottom: 12px;
+
+  button {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 8px 4px 6px;
+    border: 1px solid var(--us-line);
+    border-radius: var(--us-radius-sm);
+    background: var(--us-surface-2);
+    color: var(--us-text-2);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+
+    svg { width: 18px; height: 18px; }
+    &:hover { border-color: var(--us-line-strong); color: var(--us-heading); }
+    &.is-active {
+      border-color: var(--us-accent);
+      background: var(--us-accent-soft);
+      color: var(--us-accent-strong);
+    }
+  }
+}
+
+.us-appearance-accents {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0 4px 2px;
+
+  button {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 2px solid var(--us-surface);
+    border-radius: 50%;
+    background: var(--us-swatch);
+    box-shadow: 0 0 0 1px var(--us-line);
+    cursor: pointer;
+
+    &:hover { transform: scale(1.1); }
+    &.is-active { box-shadow: 0 0 0 2px var(--us-swatch); }
+  }
+}
+
+.us-appearance-accents { margin-bottom: 12px; }
+
+// "Keep all sections open"
+.us-appearance-switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 6px 6px;
+  border: 0;
+  border-radius: var(--us-radius-sm);
+  background: transparent;
+  color: var(--us-text);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+
+  &:hover { background: var(--us-surface-2); }
+
+  .us-sw {
+    position: relative;
+    flex: 0 0 auto;
+    width: 32px;
+    height: 18px;
+    border-radius: 999px;
+    background: var(--us-line-strong);
+    transition: background-color .15s linear;
+
+    &::before {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: var(--us-on-accent);
+      box-shadow: var(--us-shadow-1);
+      transition: transform .18s cubic-bezier(.2, 0, 0, 1);
+    }
+  }
+  &.is-active .us-sw { background: var(--us-accent); &::before { transform: translateX(14px); } }
+}
+
+// phones: the control lives in the dark bar, next to the menu toggler
+.navbar-header .us-appearance {
+  margin-left: auto;
+  .us-appearance-btn { color: var(--us-side-text); &:hover, &[aria-expanded="true"] { background: var(--us-side-hover); color: var(--us-side-text-hi); } }
+  + .navbar-toggle { margin-left: 4px; }
+}
+
+// login page: floating in the corner
+.us-appearance-floating {
+  position: fixed;
+  top: 14px;
+  right: 14px;
+  z-index: 10;
+}
+
+/* Vantage updates: a dot on the appearance button, a block at the end of its menu */
+.us-appearance-btn { position: relative; }
+.us-appearance-btn.has-update::after {
+  content: "";
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 8px;
+  height: 8px;
+  border: 2px solid var(--us-surface);
+  border-radius: 50%;
+  background: var(--us-accent);
+}
+
+.us-update {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--us-line);
+
+  &[hidden] { display: none; }
+}
+
+.us-update-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--us-accent);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  &:hover { text-decoration: underline; }
+  &:disabled { color: var(--us-text-3); cursor: default; text-decoration: none; }
+}
+
+.us-update-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 4px 6px;
+  color: var(--us-text);
+  font-size: 13px;
+
+  em { color: var(--us-text-3); font-size: 12px; font-style: normal; }
+  a { color: var(--us-accent); font-size: 12px; white-space: nowrap; }
+  small { color: var(--us-text-3); font-size: 11.5px; }
+  &.us-update-check { margin-top: -4px; }
+  &.is-ok span { color: var(--us-ok-text); font-weight: 600; }
+  &.is-bad span { color: var(--us-crit-text, var(--us-text)); font-weight: 600; }
+  &.is-busy span::before {
+    content: "";
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    margin-right: 6px;
+    border: 2px solid var(--us-accent);
+    border-right-color: transparent;
+    border-radius: 50%;
+    vertical-align: -1px;
+    animation: us-update-spin .8s linear infinite;
+  }
+}
+
+.us-update-log {
+  display: block;
+  overflow: hidden;
+  padding: 0 4px;
+  color: var(--us-text-3);
+  font-size: 11.5px;
+  font-style: normal;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.us-update-btn {
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: var(--us-radius-sm);
+  background: var(--us-accent);
+  color: var(--us-on-accent);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+
+  &:hover { filter: brightness(1.08); }
+  &.is-confirm { background: var(--us-warn, var(--us-accent)); }
+}
+
+@keyframes us-update-spin { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .us-update-row.is-busy span::before { animation: none; }
+}

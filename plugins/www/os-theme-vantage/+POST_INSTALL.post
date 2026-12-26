@@ -1,0 +1,6 @@
+# refresh the GUI: asset cache key (cache_safe() keys off index.php mtime),
+# menu and privilege caches
+rm -f /var/lib/php/tmp/opnsense_menu_cache.xml /var/lib/php/tmp/opnsense_acl_cache.json
+if [ -f /usr/local/opnsense/www/index.php ]; then
+	touch /usr/local/opnsense/www/index.php
+fi

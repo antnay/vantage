@@ -1,0 +1,4927 @@
+/*
+ * Vantage for OPNsense — Lobby: Network Map
+ * (c) ox1d3x3 — BSD 2-Clause License
+ *
+ * Builds a live topology (internet -> firewall -> networks -> devices) from
+ * core APIs only:
+ *   /api/interfaces/overview/interfaces_info   interfaces, addresses, gateways
+ *   /api/routes/gateway/status                 gateway health
+ *   /api/diagnostics/interface/get_arp         who is online (IPv4)
+ *   /api/kea/leases4/search                    hostnames (Kea, optional)
+ *   /api/dnsmasq/leases/search                 hostnames (Dnsmasq, optional)
+ *   /api/dhcpv4/leases/search_lease            hostnames (ISC DHCP, optional)
+ *   /api/vantage/networkmap/rates             live speed per device (pf counters)
+ *   /api/diagnostics/traffic/top/<ifs>         live per-host traffic (only if the above fails)
+ *   /api/vantage/networkmap/*                 custom device names and icons
+ *   /api/vantage/accesspoints/status          which access point each Wi-Fi device is on (OpenWrt, optional)
+ *
+ * Optional sources are read with fetch() so a missing service or plugin never
+ * triggers the GUI's global ajax error dialog. Every value from the network
+ * (hostnames, labels, vendors) is HTML-escaped before it is rendered.
+ */
+(function () {
+    'use strict';
+
+    var root = document.getElementById('usn');
+    if (!root) {
+        return;
+    }
+
+    /* ------------------------------------------------------------ strings */
+    var T = {};
+    Object.keys(root.dataset).forEach(function (k) {
+        if (k.indexOf('t') === 0 && k.length > 1) {
+            var key = k.charAt(1).toLowerCase() + k.slice(2);
+            T[key] = root.dataset[k];
+        }
+    });
+    function t(key, fallback) {
+        return T[key] || fallback;
+    }
+
+    /* -------------------------------------------------------------- icons */
+    var ICONS = {
+        laptop: 'fa-laptop',
+        desktop: 'fa-desktop',
+        mobile: 'fa-mobile-screen-button',
+        tablet: 'fa-tablet-screen-button',
+        tv: 'fa-tv',
+        game: 'fa-gamepad',
+        server: 'fa-server',
+        nas: 'fa-hard-drive',
+        printer: 'fa-print',
+        camera: 'fa-video',
+        ap: 'fa-wifi',
+        switch: 'fa-network-wired',
+        router: 'fa-route',
+        iot: 'fa-lightbulb',
+        speaker: 'fa-volume-high',
+        watch: 'fa-clock',
+        car: 'fa-car',
+        other: 'fa-circle-question'
+    };
+    var ICON_LABELS = {
+        laptop: 'Laptop', desktop: 'Desktop', mobile: 'Phone', tablet: 'Tablet', tv: 'TV / media',
+        game: 'Console', server: 'Server', nas: 'NAS', printer: 'Printer', camera: 'Camera',
+        ap: 'Access point', switch: 'Switch', router: 'Router', iot: 'Smart home', speaker: 'Speaker',
+        watch: 'Wearable', car: 'Car', other: 'Other'
+    };
+
+    /* cable colours: yours, or its socket's */
+    var CABLE_COLORS = { blue: '#3b82f6', purple: '#a855f7', teal: '#14b8a6', amber: '#f59e0b', pink: '#ec4899',
+        green: '#22c55e', red: '#ef4444', slate: '#64748b' };
+    var CABLE_NAMES = { blue: 'Blue', purple: 'Purple', teal: 'Teal', amber: 'Amber', pink: 'Pink', green: 'Green', red: 'Red', slate: 'Slate' };
+    var AUTO_COLORS = ['blue', 'purple', 'teal', 'amber', 'pink', 'green', 'red'];   /* one per cable, in lane order */
+
+    /* first match wins; tested against "hostname vendor" (lower case) */
+    var GUESS = [
+        [/iphone|android|pixel|galaxy|oneplus|redmi|xiaomi.*(phone|mi)|huawei-p|oppo|vivo|motorola|moto[- ]/, 'mobile'],
+        [/ipad|tab[- ]?s\d|kindle|fire[- ]?tab|surface go/, 'tablet'],
+        [/watch|fitbit|garmin/, 'watch'],
+        [/macbook|laptop|thinkpad|notebook|xps|zenbook|surface/, 'laptop'],
+        [/imac|mac[- ]?mini|mac[- ]?studio|desktop|-pc\b|\bpc\b|workstation/, 'desktop'],
+        [/xbox|playstation|ps[45]\b|nintendo|switch-?oled|steamdeck|steam-deck|sony interactive/, 'game'],
+        [/apple[- ]?tv|appletv|roku|chromecast|shield|firetv|fire[- ]?tv|bravia|webos|lg[- ]?tv|samsung[- ]?tv|tizen|\btv\b|hisense|tcl/, 'tv'],
+        [/sonos|homepod|echo|alexa|nest[- ]?(mini|audio|hub)|bose|speaker/, 'speaker'],
+        [/printer|laserjet|officejet|deskjet|epson|brother|canon|lexmark|kyocera|xerox|ricoh/, 'printer'],
+        [/synology|qnap|\bnas\b|truenas|unraid|asustor|terramaster|zimaos|casaos/, 'nas'],
+        [/cam\b|camera|hikvision|dahua|reolink|amcrest|axis comm|wyze|eufy|arlo|doorbell|nvr|frigate/, 'camera'],
+        [/\bap\b|access[- ]?point|unifi|ubiquiti|aruba|ruckus|eap\d|deco|omada|mikrotik/, 'ap'],
+        [/switch|netgear|tp-?link|d-?link|zyxel|cisco/, 'switch'],
+        [/router|openwrt|gl-?inet|fritz|asus-?rt/, 'router'],
+        [/espressif|tuya|shelly|sonoff|tasmota|hue|philips lighting|lifx|wiz|nest|ring|ecobee|smart|esp32|esp8266|home[- ]?assistant|zigbee|tado/, 'iot'],
+        [/proxmox|esxi|vmware|server|srv|docker|kube|raspberry|pi-?hole|nuc/, 'server'],
+        [/tesla|car\b/, 'car'],
+        [/apple/, 'laptop']
+    ];
+
+    function guessIcon(dev) {
+        var hay = ((dev.hostname || '') + ' ' + (dev.vendor || '')).toLowerCase();
+        for (var i = 0; i < GUESS.length; i++) {
+            if (GUESS[i][0].test(hay)) {
+                return GUESS[i][1];
+            }
+        }
+        return 'other';
+    }
+
+    /* ------------------------------------------------------------ helpers */
+    function esc(v) {
+        return String(v === undefined || v === null ? '' : v)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    function normMac(m) {
+        m = String(m || '').trim().toLowerCase().replace(/-/g, ':');
+        return /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(m) ? m : '';
+    }
+
+    function ipSortKey(ip) {
+        var p = String(ip || '').split('.');
+        if (p.length !== 4) {
+            return Number.MAX_SAFE_INTEGER;
+        }
+        return ((+p[0] * 256 + +p[1]) * 256 + +p[2]) * 256 + +p[3];
+    }
+
+    function fmtBits(bits) {
+        bits = +bits || 0;
+        var units = ['b/s', 'Kb/s', 'Mb/s', 'Gb/s'];
+        var i = 0;
+        while (bits >= 1000 && i < units.length - 1) {
+            bits /= 1000;
+            i++;
+        }
+        return (i === 0 ? Math.round(bits) : bits.toFixed(bits >= 100 ? 0 : 1)) + ' ' + units[i];
+    }
+
+    /* compact form for tiles: 42.5M, 820K */
+    function fmtBitsShort(bits) {
+        bits = +bits || 0;
+        var units = ['', 'K', 'M', 'G'];
+        var i = 0;
+        while (bits >= 1000 && i < units.length - 1) {
+            bits /= 1000;
+            i++;
+        }
+        return (i === 0 ? Math.round(bits) : bits.toFixed(bits >= 100 ? 0 : 1)) + units[i];
+    }
+
+    /* bytes, short: 812K, 4.3M, 1.2G, 2.1T */
+    function fmtBytesShort(b) {
+        b = +b || 0;
+        var units = ['B', 'K', 'M', 'G', 'T'];
+        var i = 0;
+        while (b >= 1000 && i < units.length - 1) {
+            b /= 1000;
+            i++;
+        }
+        return (i === 0 ? Math.round(b) : b.toFixed(b >= 10 ? 0 : 1)) + units[i];
+    }
+
+    /* bytes, long: 812 B, 4.3 MB, 1.2 GB */
+    function fmtBytesLong(b) {
+        return fmtBytesShort(b).replace(/^([\d.]+)([KMGT]?)B?$/, function (m, n, u) { return n + ' ' + u + 'B'; });
+    }
+
+    /*
+     * Write markup only when it changed: periodic refreshes then cost nothing
+     * when the network is unchanged, and hover/focus stay where they are.
+     */
+    function setHtml(el, html) {
+        if (el && el.__usnHtml !== html) {
+            el.innerHTML = html;
+            el.__usnHtml = html;
+            return true;
+        }
+        return false;
+    }
+
+    function rows(data) {
+        if (!data) {
+            return [];
+        }
+        if (Array.isArray(data)) {
+            return data;
+        }
+        if (Array.isArray(data.rows)) {
+            return data.rows;
+        }
+        if (Array.isArray(data.items)) {
+            return data.items;
+        }
+        return [];
+    }
+
+    /* OPNsense's API writes & < > as &amp; &lt; &gt; in every answer: read them back once, here */
+    function plain(v) {
+        if (typeof v === 'string') {
+            return v.indexOf('&') === -1 ? v : v.replace(/&(amp|lt|gt);/g, function (m, e) { return { amp: '&', lt: '<', gt: '>' }[e]; });
+        }
+        if (Array.isArray(v)) {
+            return v.map(plain);
+        }
+        if (v && typeof v === 'object') {
+            var out = {};
+            Object.keys(v).forEach(function (k) { out[plain(k)] = plain(v[k]); });
+            return out;
+        }
+        return v;
+    }
+
+    function fetchJson(url, timeoutMs) {
+        var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, timeoutMs || 20000) : null;
+        return fetch(url, {
+            credentials: 'same-origin',
+            headers: { 'Accept': 'application/json' },
+            signal: ctrl ? ctrl.signal : undefined
+        }).then(function (r) {
+            if (!r.ok) {
+                return null;
+            }
+            return r.json().then(plain).catch(function () { return null; });
+        }).catch(function () {
+            return null;
+        }).then(function (v) {
+            if (timer) {
+                clearTimeout(timer);
+            }
+            return v;
+        });
+    }
+
+    function postJson(url, payload) {
+        return new Promise(function (resolve) {
+            $.ajax({
+                url: url,
+                type: 'POST',
+                dataType: 'json',
+                contentType: 'application/json; charset=utf-8',
+                data: JSON.stringify(payload || {}),
+                global: false,
+                success: function (data) { resolve(plain(data || {})); },
+                error: function (xhr) { resolve(plain((xhr && xhr.responseJSON) || { result: 'failed' })); }
+            });
+        });
+    }
+
+    /* -------------------------------------------------------------- state */
+    /* a forgotten device counts as back when the every-minute job saw it this long after it was
+       forgotten: longer than an ARP entry outlives a device that just left (20 minutes on FreeBSD) */
+    var BACK_AFTER = 22 * 60;
+
+    var S = {
+        interfaces: [],     // assigned, enabled interfaces
+        gateways: [],
+        devices: {},        // mac -> device
+        labels: {},         // mac -> {uuid, name, icon}
+        forgotten: {},      // mac -> when it was forgotten (kept off the map while offline)
+        forgetting: {},     // mac -> when: being saved
+        unforgetting: {},   // mac -> true: Undo or "came back" being saved
+        forgetAsk: '',      // the device whose "Forget this device" is waiting for a yes
+        pins: {},           // mac -> [dx, dy]: moved by hand, from the top-left of what it connects through
+        pinsDirty: false,   // moved since the last save (saved when Arrange is switched off)
+        arrange: false,     // Arrange: dragging a device moves it, not the map
+        drag: null,         // {mac, pin}: the device being dragged (the layout reads it)
+        system: null,
+        rates: {},          // ip -> {in, out}
+        filter: 'all',
+        query: '',
+        showOffline: true,
+        live: true,
+        loaded: false,
+        failed: false,
+        updated: null,
+        blocked: {},        // mac -> true: blocked completely (Profiles model, "blocked")
+        canBlock: false,    // the block API answered (privilege, Vantage 1.10+)
+        self: null,         // the MAC of the device this page runs on: never offered for blocking
+        pending: {},        // mac -> true (on) / false (off) while a block or allow is being saved
+        anim: {},           // mac -> {kind: 'cut' | 'join', t: ms}
+        kids: {},           // mac -> [mac, ...] drawn under it (its subtree's traffic runs on its wire)
+        collapsed: {},      // node id -> true: its connected devices folded away
+        layout: null,
+        mobile: false,      // the phone view (a vertical tree)
+        group: true,        // devices of several networks in groups (false: one list)
+        ports: [],          // the firewall's physical ports, in order: ETH0, ETH1...
+        portMacs: {},       // mac -> port, learned by the bridges
+        pop: null,          // the open popover: {kind: 'cable'|'port', key}
+        inet: null,         // the Internet strip's data (false: not available here)
+        netOnCard: false,
+        view: null,         // {x, y, k}: where the map is panned and zoomed to
+        viewReady: false,
+        suppressClick: false,
+        selected: null,     // the device whose panel is open
+        panelTab: 'overview',
+        panelMsg: '',
+        railOpen: true,     // the left filter/group rail is open
+        facets: {},         // active rail filters: {status:{online,offline}, client:{wired,wifi}, vlan:{ifid:true}, label:{color:true}}
+        railShut: {},       // which rail sections are collapsed
+        spotlight: false,   // dim everything except the selected node(s) and their branch
+        groups: [],         // saved named groups: [{id, name, color, members:[mac,...]}]
+        groupByVlan: false, // draw a soft zone per network (VLAN) behind its members
+        groupsDirty: false, // groups changed since the last save
+        pick: {},           // mac -> true: nodes picked for a new group (multi-select on the map)
+        aps: [],            // connected OpenWrt access points (accesspoints.js)
+        wifi: {},           // mac -> {ap, ssid, band, signal, now...}: what they say about their devices
+        apNode: {},         // access point id -> its device on the map
+        apOf: {},           // mac of that device -> the access point
+        rules: null         // its profiles (Shield), null: not asked yet, false: not available
+    };
+
+    try {
+        var pref = JSON.parse(window.localStorage.getItem('vantage.netmap') || '{}');
+        if (typeof pref.showOffline === 'boolean') {
+            S.showOffline = pref.showOffline;
+        }
+        if (typeof pref.live === 'boolean') {
+            S.live = pref.live;
+        }
+        if (typeof pref.group === 'boolean') {
+            S.group = pref.group;
+        }
+        if (typeof pref.railOpen === 'boolean') {
+            S.railOpen = pref.railOpen;
+        }
+        if (typeof pref.spotlight === 'boolean') {
+            S.spotlight = pref.spotlight;
+        }
+        if (typeof pref.groupByVlan === 'boolean') {
+            S.groupByVlan = pref.groupByVlan;
+        }
+        if (pref.railShut && typeof pref.railShut === 'object') {
+            S.railShut = pref.railShut;
+        }
+        var view = JSON.parse(window.localStorage.getItem('vantage.netmap.view2') || 'null');
+        if (view && isFinite(view.x) && isFinite(view.y) && isFinite(view.k) && view.k >= 0.3 && view.k <= 2) {
+            S.view = { x: +view.x, y: +view.y, k: +view.k };
+        }
+        if (pref.collapsed && typeof pref.collapsed === 'object') {
+            Object.keys(pref.collapsed).forEach(function (k) {
+                if (pref.collapsed[k] === true) {
+                    S.collapsed[k] = true;
+                }
+            });
+        }
+    } catch (e) { /* storage unavailable */ }
+
+    function savePrefs() {
+        try {
+            window.localStorage.setItem('vantage.netmap', JSON.stringify({ showOffline: S.showOffline, live: S.live, group: S.group, collapsed: S.collapsed,
+                railOpen: S.railOpen, spotlight: S.spotlight, groupByVlan: S.groupByVlan, railShut: S.railShut }));
+        } catch (e) { /* ignore */ }
+    }
+
+    function isUplink(ifc) {
+        var lt = String(ifc.link_type || '').toLowerCase();
+        return (Array.isArray(ifc.gateways) && ifc.gateways.length > 0) ||
+            ['dhcp', 'pppoe', 'pptp', 'l2tp', 'ppp'].indexOf(lt) !== -1 ||
+            ifc.identifier === 'wan';
+    }
+
+    /* optional DHCP services: only ask the ones present in this GUI's menu */
+    function hasMenu(path) {
+        return !!document.querySelector('#mainmenu a[href^="' + path + '"]');
+    }
+
+    /* --------------------------------------------------------------- load */
+    function load() {
+        return Promise.all([
+            fetchJson('/api/interfaces/overview/interfaces_info'),
+            fetchJson('/api/routes/gateway/status'),
+            fetchJson('/api/diagnostics/interface/get_arp', 30000),
+            hasMenu('/ui/kea/') ? fetchJson('/api/kea/leases4/search') : Promise.resolve(null),
+            hasMenu('/ui/dnsmasq/') ? fetchJson('/api/dnsmasq/leases/search') : Promise.resolve(null),
+            hasMenu('/ui/dhcpv4/leases') ? fetchJson('/api/dhcpv4/leases/search_lease') : Promise.resolve(null),
+            fetchJson('/api/vantage/networkmap/search_device'),
+            S.system ? Promise.resolve(S.system) : fetchJson('/api/diagnostics/system/system_information'),
+            Promise.resolve(null), /* read-only fork: profiles/block feature removed */
+            fetchJson('/api/vantage/networkmap/ports'),
+            fetchJson('/api/vantage/networkmap/usage', 30000),
+            fetchJson('/api/vantage/networkmap/forgotten' + ((S.loads = (S.loads || 0) + 1) % 10 === 1 ? '?seen=1' : '')),
+            fetchJson('/api/vantage/networkmap/layout'),
+            fetchJson('/api/vantage/networkmap/groups')
+        ]).then(function (res) {
+            /* the saved arrangement; never over moves not saved yet */
+            if (res[12] && res[12].layout && typeof res[12].layout === 'object' && !S.pinsDirty && !S.arrange) {
+                var pins = {};
+                Object.keys(res[12].layout).forEach(function (m) {
+                    var v = res[12].layout[m], mm = normMac(m);
+                    if (mm && Array.isArray(v) && v.length >= 2 && isFinite(v[0]) && isFinite(v[1])) {
+                        pins[mm] = [+v[0], +v[1]];
+                    }
+                });
+                S.pins = pins;
+            }
+            /* saved groups (never over local edits not saved yet) */
+            if (res[13] && Array.isArray(res[13].groups) && !S.groupsDirty) {
+                S.groups = res[13].groups.filter(function (g) {
+                    return g && g.name && g.color && Array.isArray(g.members) && g.members.length;
+                }).map(function (g, i) {
+                    return { id: 'g' + i + '_' + Date.now().toString(36),
+                        name: String(g.name), color: String(g.color),
+                        members: g.members.map(normMac).filter(Boolean) };
+                });
+            }
+            loadDns();
+            /* Internet data per device (24 hours, all time); kept when one poll fails */
+            if (res[10] && res[10].ok && res[10].devices) {
+                S.usage = res[10].devices;
+                S.usageSince = res[10].since || 0;
+            }
+            var ifRows = rows(res[0]);
+            if (!res[0] || (!ifRows.length && !rows(res[2]).length)) {
+                S.failed = !S.loaded;
+            } else {
+                S.failed = false;
+            }
+
+            /* interfaces */
+            var ifaces = [];
+            var byDevice = {};
+            ifRows.forEach(function (r) {
+                if (!r || !r.identifier || r.enabled === false) {
+                    return;
+                }
+                var ifc = {
+                    id: String(r.identifier),
+                    name: String(r.description || r.identifier).trim(),
+                    device: String(r.device || r.ifname || ''),
+                    status: String(r.status || ''),
+                    addr4: String(r.addr4 || ''),
+                    addr6: String(r.addr6 || ''),
+                    mac: normMac(r.macaddr),
+                    link_type: r.link_type,
+                    gateways: Array.isArray(r.gateways) ? r.gateways : [],
+                    identifier: String(r.identifier),
+                    vlan: r.vlan_tag || null
+                };
+                /* loopback (lo0, 127.0.0.1) never has clients: leave it off the map */
+                if (/^lo\d*$/.test(ifc.device) || /^127\./.test(ifc.addr4)) {
+                    return;
+                }
+                ifc.uplink = isUplink(ifc);
+                ifaces.push(ifc);
+                if (ifc.device) {
+                    byDevice[ifc.device] = ifc;
+                }
+            });
+            S.interfaces = ifaces;
+            S.gateways = rows(res[1]).filter(function (g) { return g && g.name; });
+
+            var ownMacs = {};
+            ifaces.forEach(function (i) {
+                if (i.mac) {
+                    ownMacs[i.mac] = true;
+                }
+            });
+
+            /* devices: ARP = online */
+            var devices = {};
+            function devFor(mac) {
+                if (!devices[mac]) {
+                    devices[mac] = {
+                        mac: mac, ips: [], hostname: '', vendor: '', ifname: '', ifid: '',
+                        online: false, lease: false
+                    };
+                }
+                return devices[mac];
+            }
+            function addIp(d, ip) {
+                if (ip && d.ips.indexOf(ip) === -1) {
+                    d.ips.push(ip);
+                }
+            }
+
+            rows(res[2]).forEach(function (a) {
+                var mac = normMac(a && a.mac);
+                if (!mac || ownMacs[mac] || a.permanent === true || a.expired === true) {
+                    return;
+                }
+                var d = devFor(mac);
+                d.online = true;
+                addIp(d, a.ip);
+                d.hostname = d.hostname || String(a.hostname || '');
+                d.vendor = d.vendor || String(a.manufacturer || '');
+                if (a.intf && byDevice[a.intf]) {
+                    d.ifid = byDevice[a.intf].id;
+                }
+                d.ifname = d.ifname || String(a.intf_description || a.intf || '');
+            });
+
+            /* leases: names, and devices that are currently offline */
+            function applyLease(l, macKey, ipKey, hostKey, ifKey, ifDescrKey, vendorKey) {
+                var mac = normMac(l && l[macKey]);
+                if (!mac || ownMacs[mac]) {
+                    return;
+                }
+                var known = !!devices[mac];
+                var d = devFor(mac);
+                d.lease = true;
+                if (!known) {
+                    addIp(d, l[ipKey]);
+                }
+                if (l[hostKey] && !d.hostname) {
+                    d.hostname = String(l[hostKey]).replace(/\.$/, '');
+                }
+                if (vendorKey && l[vendorKey] && !d.vendor) {
+                    d.vendor = String(l[vendorKey]);
+                }
+                if (!d.ifid) {
+                    var dev = l[ifKey] && byDevice[l[ifKey]];
+                    if (dev) {
+                        d.ifid = dev.id;
+                    } else if (l[ifDescrKey]) {
+                        var hit = ifaces.filter(function (i) { return i.name === l[ifDescrKey]; })[0];
+                        if (hit) {
+                            d.ifid = hit.id;
+                        }
+                    }
+                }
+                d.ifname = d.ifname || String(l[ifDescrKey] || '');
+            }
+            rows(res[3]).forEach(function (l) { applyLease(l, 'hwaddr', 'address', 'hostname', 'if', 'if_descr', 'mac_info'); });
+            rows(res[4]).forEach(function (l) { applyLease(l, 'hwaddr', 'address', 'hostname', 'if', 'if_descr', 'mac_info'); });
+            rows(res[5]).forEach(function (l) { applyLease(l, 'mac', 'address', 'hostname', 'if', 'if_descr', 'man'); });
+
+            /* assign by subnet when ARP/lease did not tell us the interface */
+            Object.keys(devices).forEach(function (mac) {
+                var d = devices[mac];
+                if (!d.ifid && d.ips.length) {
+                    var hit = ifaces.filter(function (i) { return inSubnet(d.ips[0], i.addr4); })[0];
+                    if (hit) {
+                        d.ifid = hit.id;
+                    }
+                }
+                d.ips.sort(function (a, b) { return ipSortKey(a) - ipSortKey(b); });
+            });
+            /* forgotten devices (one-time visitors) stay off the map while offline; one that
+               connects again is simply back, and leaves the list */
+            if (res[11] && Array.isArray(res[11].forgotten)) {
+                var fg = {};
+                res[11].forgotten.forEach(function (x) {
+                    var m = normMac(x && x.mac);
+                    if (!m || m in S.unforgetting) {
+                        return;
+                    }
+                    if ((+x.seen || 0) > (+x.t || 0) + BACK_AFTER) {
+                        cameBack(m);           // it connected again while the map was closed
+                    } else {
+                        fg[m] = +x.t || 0;
+                    }
+                });
+                Object.keys(S.forgetting).forEach(function (m) {
+                    fg[m] = S.forgetting[m];
+                });
+                S.forgotten = fg;
+            }
+            Object.keys(S.forgotten).forEach(function (m) {
+                var d = devices[m];
+                if (!d) {
+                    return;
+                }
+                if (d.online) {
+                    cameBack(m);
+                } else {
+                    delete devices[m];
+                }
+            });
+            S.devices = devices;
+
+            /* labels */
+            if (res[6]) {
+                var labels = {};
+                rows(res[6]).forEach(function (r) {
+                    var mac = normMac(r && r.mac);
+                    if (mac) {
+                        labels[mac] = { uuid: r.uuid, name: String(r.name || ''), icon: String(r.icon || ''), parent: normMac(r.parent) || '',
+                            link: String(r.link || ''), port: String(r.port || ''), color: String(r.color || '') };
+                    }
+                });
+                S.labels = labels;
+            }
+
+            if (res[7] && typeof res[7] === 'object') {
+                S.system = res[7];
+            }
+            if (res[8] && Array.isArray(res[8].blocked)) {
+                var blocked = {};
+                res[8].blocked.forEach(function (m) {
+                    m = normMac(m);
+                    if (m) {
+                        blocked[m] = true;
+                    }
+                });
+                /* a block or allow still being saved wins over what the server knew a moment ago */
+                Object.keys(S.pending).forEach(function (m) {
+                    if (S.pending[m]) {
+                        blocked[m] = true;
+                    } else {
+                        delete blocked[m];
+                    }
+                });
+                S.blocked = blocked;
+                S.self = normMac(res[8].self) || null;
+                S.canBlock = true;
+            }
+            /* the firewall's own ports: what runs over each, and who was learned behind which */
+            if (res[9] && Array.isArray(res[9].ports)) {
+                S.ports = res[9].ports.filter(function (p) { return p && /^[a-z][a-z0-9_]*\d$/.test(String(p.name)); }).map(function (p, i) {
+                    return { name: String(p.name), label: 'ETH' + i, up: !!p.up, speed: String(p.speed || ''),
+                        carries: Array.isArray(p.carries) ? p.carries.map(String) : [String(p.name)] };
+                });
+                var pm = {};
+                Object.keys(res[9].macs || {}).forEach(function (m) {
+                    var k = normMac(m);
+                    if (k) {
+                        pm[k] = String(res[9].macs[m]);
+                    }
+                });
+                S.portMacs = pm;
+            }
+            S.loaded = true;
+            S.updated = new Date();
+        });
+    }
+
+    function inSubnet(ip, cidr) {
+        var m = /^(\d+\.\d+\.\d+\.\d+)\/(\d+)$/.exec(String(cidr || ''));
+        if (!m || !/^\d+\.\d+\.\d+\.\d+$/.test(ip)) {
+            return false;
+        }
+        var bits = +m[2];
+        if (bits <= 0) {
+            return true;
+        }
+        var mask = bits >= 32 ? 0xffffffff : (~((1 << (32 - bits)) - 1)) >>> 0;
+        return ((ipSortKey(ip) & mask) >>> 0) === ((ipSortKey(m[1]) & mask) >>> 0);
+    }
+
+    /* ------------------------------------------------------ access points
+     * Asked beside the map's own data, never before it: one that is off must not hold the map up.
+     */
+    var AP = window.VantageAps || null;
+
+    function useAps(d) {
+        if (!d || !d.ok || !Array.isArray(d.aps) || !d.wifi || typeof d.wifi !== 'object') {
+            return false;
+        }
+        var wifi = {};
+        Object.keys(d.wifi).forEach(function (m) {
+            if (normMac(m) && d.wifi[m]) {
+                wifi[normMac(m)] = d.wifi[m];
+            }
+        });
+        S.aps = d.aps.filter(function (a) { return a && a.id; });
+        S.wifi = wifi;
+        S.cable = {};
+        Object.keys(d.cable && typeof d.cable === 'object' ? d.cable : {}).forEach(function (m) {
+            if (normMac(m) && d.cable[m]) {
+                S.cable[normMac(m)] = d.cable[m];
+            }
+        });
+        S.apsNow = +d.t || Date.now() / 1000;       // the firewall's clock: a phone's may be wrong
+        placeAps();
+        return true;
+    }
+
+    /* which device on the map is which access point: the one with one of its addresses */
+    function placeAps() {
+        S.apNode = {};
+        S.apOf = {};
+        S.aps.forEach(function (a) {
+            var hit = (a.macs || []).map(normMac).filter(function (m) { return m && S.devices[m] && !S.apOf[m]; })[0];
+            if (hit) {
+                S.apNode[a.id] = hit;
+                S.apOf[hit] = a;
+            }
+        });
+    }
+
+    /* one that is slow must not have the next refresh ask on top of it; after a change (fresh) an
+       answer from before it is dropped */
+    function loadAps(fresh) {
+        if (S.apsAsked && !fresh) {
+            return S.apsAsked;
+        }
+        var me = Promise.resolve({ ok: false }).then(function (d) { /* read-only fork: OpenWrt AP integration removed */
+            if (S.apsAsked !== me) {
+                return false;
+            }
+            S.apsAsked = null;
+            S.canAps = !!(d && d.ok);
+            return useAps(d);
+        });
+        S.apsAsked = me;
+        return me;
+    }
+
+    /* a device that is on now but on none of them has moved to one that is not connected here (or to
+       a cable): the last place holds for as long as the firewall itself takes to notice it left */
+    var LAST_FOR = 20 * 60;
+
+    function wifiOf(mac) {
+        var w = S.wifi[mac];
+        var d = S.devices[mac];
+        if (!w || (!w.now && d && d.online && S.apsNow - w.t > LAST_FOR)) {
+            return null;
+        }
+        return w;
+    }
+
+    /* what the access points say a device connects through, or '' */
+    function autoParent(mac) {
+        var w = wifiOf(mac);
+        if (!w && S.apOf[mac]) {            // an access point linked over Wi-Fi: its radio is the other's device
+            (S.apOf[mac].macs || []).some(function (m) {
+                w = S.wifi[m] && S.wifi[m].now && S.wifi[m].ap !== S.apOf[mac].id ? S.wifi[m] : null;
+                return !!w;
+            });
+        }
+        var c = w ? null : (S.cable || {})[mac];          // plugged in behind it: it knows from its switch
+        var node = w ? S.apNode[w.ap] : c ? S.apNode[c.ap] : '';
+        return node && node !== mac ? node : '';
+    }
+
+    /* what you set by hand; "via this access point" only until the access points know better */
+    function handParent(mac) {
+        var l = S.labels[mac];
+        var p = l && l.parent && l.parent !== mac ? l.parent : '';
+        return p && S.apOf[p] && autoParent(mac) ? '' : p;
+    }
+
+    /* ------------------------------------------------------- live traffic */
+    var trafficTimer = null;
+    var trafficBusy = false;
+
+    function lanIds() {
+        return S.interfaces.filter(function (i) { return !i.uplink && i.status === 'up'; })
+            .map(function (i) { return i.id; });
+    }
+
+    function pollTraffic() {
+        clearTimeout(trafficTimer);
+        trafficTimer = null;
+        if (!S.live || trafficBusy) {
+            return;
+        }
+        var ids = lanIds();
+        if (!ids.length || document.hidden) {
+            trafficTimer = setTimeout(pollTraffic, 5000);
+            return;
+        }
+        trafficBusy = true;
+        var again = 4000;
+        liveRates(ids).then(function (rates) {
+            if (rates === null) {
+                again = 1200;           // a first reading: nothing to compare with yet; keep what is shown
+                return;
+            }
+            S.rates = rates;
+            updateRates();
+            pulseLive();
+        }).then(function () {
+            trafficBusy = false;
+            if (S.live) {
+                trafficTimer = setTimeout(pollTraffic, again);
+            }
+        });
+    }
+
+    /* live speeds per address {in, out} (bits/s; in = download). Vantage's own reader of pf's
+       connection counters, about 0.2 s; core's iftop sampler (4 s a time) only when that fails */
+    function liveRates(ids) {
+        if (S.ownRates === false) {
+            return coreRates(ids);
+        }
+        return fetchJson('/api/vantage/networkmap/rates', 15000).then(function (d) {
+            if (!d || !d.ok || !d.rates || typeof d.rates !== 'object') {
+                S.ownRates = (S.ownRates || 0) - 1;
+                if (S.ownRates <= -3) {
+                    S.ownRates = false;    // three misses in a row: core's sampler for this visit
+                }
+                return coreRates(ids);
+            }
+            S.ownRates = 1;
+            if (!d.interval) {
+                return null;
+            }
+            var byMac = {};
+            Object.keys(d.macs || {}).forEach(function (m) {
+                var v = d.macs[m], mm = normMac(m);
+                if (mm && Array.isArray(v)) {
+                    byMac[mm] = { in: +v[0] || 0, out: +v[1] || 0 };
+                }
+            });
+            S.macRates = byMac;
+            var rates = {};
+            Object.keys(d.rates).forEach(function (ip) {
+                var v = d.rates[ip];
+                if (Array.isArray(v)) {
+                    rates[ip] = { in: +v[0] || 0, out: +v[1] || 0 };
+                }
+            });
+            return rates;
+        });
+    }
+
+    function coreRates(ids) {
+        S.macRates = null;               // core's sampler answers per address only
+        return fetchJson('/api/diagnostics/traffic/top/' + ids.map(encodeURIComponent).join(','), 30000).then(function (data) {
+            var rates = {};
+            if (data && typeof data === 'object') {
+                Object.keys(data).forEach(function (intf) {
+                    var recs = (data[intf] && data[intf].records) || [];
+                    recs.forEach(function (r) {
+                        if (r && r.address) {
+                            var cur = rates[r.address] || { in: 0, out: 0 };
+                            cur.in += +r.rate_bits_in || 0;
+                            cur.out += +r.rate_bits_out || 0;
+                            rates[r.address] = cur;
+                        }
+                    });
+                });
+            }
+            return rates;
+        });
+    }
+
+    function pulseLive() {
+        var dot = root.querySelector('.usn-live-dot');
+        var reduce = false;
+        try {
+            reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        } catch (e) { /* ignore */ }
+        if (dot && typeof dot.animate === 'function' && !reduce) {
+            dot.animate([{ opacity: 0.2 }, { opacity: 1 }], { duration: 700, easing: 'ease-out' });
+        }
+    }
+
+    function deviceRate(d) {
+        var m = S.macRates && S.macRates[d.mac];
+        if (m) {                         // per device: its IPv4 and IPv6 traffic together
+            return { in: m.in, out: m.out };
+        }
+        var r = { in: 0, out: 0 };
+        d.ips.forEach(function (ip) {
+            var x = S.rates[ip];
+            if (x) {
+                r.in += x.in;
+                r.out += x.out;
+            }
+        });
+        return r;
+    }
+
+    function rateHtml(r, short) {
+        if (!r || (!r.in && !r.out)) {
+            return '';
+        }
+        var f = short ? fmtBitsShort : fmtBits;
+        return '<span class="usn-rate" title="' + esc(fmtBits(r.in) + ' / ' + fmtBits(r.out)) + '">' +
+            '<span class="usn-rate-dl"><i class="fa fa-arrow-down"></i>' + esc(f(r.in)) + '</span> ' +
+            '<span class="usn-rate-ul"><i class="fa fa-arrow-up"></i>' + esc(f(r.out)) + '</span></span>';
+    }
+
+    function updateRates() {
+        var total = { in: 0, out: 0 };
+        root.querySelectorAll('[data-mac]').forEach(function (el) {
+            var d = S.devices[el.getAttribute('data-mac')];
+            var slot = el.querySelector('.usn-tile-rate');
+            if (!d || !slot) {
+                return;
+            }
+            var r = deviceRate(d);
+            setHtml(slot, S.live ? rateHtml(r, true) : '');
+            /* "active" (ripple pulse) only for genuinely busy devices, to match the
+               calmer wire flow and keep the map quiet with many idle devices */
+            el.classList.toggle('is-active', !!S.live && d.online && (r.in + r.out) > 192000);
+        });
+        Object.keys(S.devices).forEach(function (mac) {
+            var r = deviceRate(S.devices[mac]);
+            total.in += r.in;
+            total.out += r.out;
+        });
+        var tot = root.querySelector('[data-usn-total]');
+        if (tot) {
+            setHtml(tot, S.live ? ('<span class="usn-nw">' + esc(fmtBits(total.in)) + '</span> <small>/</small> <span class="usn-nw">' + esc(fmtBits(total.out)) + '</span>') : '&mdash;');
+        }
+        var perNet = {};
+        var other = { in: 0, out: 0 };
+        var lan = {};
+        S.interfaces.forEach(function (i) {
+            if (!i.uplink) {
+                lan[i.id] = true;
+            }
+        });
+        Object.keys(S.devices).forEach(function (mac) {
+            var d = S.devices[mac];
+            var x = deviceRate(d);
+            var bucket = lan[d.ifid] ? (perNet[d.ifid] = perNet[d.ifid] || { in: 0, out: 0 }) : other;
+            bucket.in += x.in;
+            bucket.out += x.out;
+        });
+        root.querySelectorAll('[data-usn-net-rate]').forEach(function (el) {
+            setHtml(el, S.live ? rateHtml(perNet[el.getAttribute('data-usn-net-rate')] || { in: 0, out: 0 }) : '');
+        });
+        var fwRate = root.querySelector('[data-usn-total-rate]');
+        if (fwRate) {
+            setHtml(fwRate, S.live ? rateHtml(total) : '');
+        }
+        updateFlows(total, perNet, other);
+        updateHardware();
+        updatePanelRate();
+        root.classList.toggle('usn-live', !!S.live);
+    }
+
+    /* ------------------------------------------------------------- render */
+    function label(d) {
+        var l = S.labels[d.mac];
+        return (l && l.name) || (S.apOf[d.mac] ? S.apOf[d.mac].name : '') || d.hostname || d.vendor || d.ips[0] || d.mac;
+    }
+
+    function iconKey(d) {
+        var l = S.labels[d.mac];
+        if (l && l.icon && l.icon !== 'auto' && ICONS[l.icon]) {
+            return l.icon;
+        }
+        return S.apOf[d.mac] ? 'ap' : guessIcon(d);
+    }
+
+    function matches(d) {
+        if (!S.showOffline && !d.online && !S.blocked[d.mac]) {
+            return false;
+        }
+        if (S.filter === 'blocked') {
+            if (!S.blocked[d.mac]) {
+                return false;
+            }
+        } else if (S.filter !== 'all' && d.ifid !== S.filter) {
+            return false;
+        }
+        if (!S.query) {
+            return true;
+        }
+        var hay = [label(d), d.hostname, d.vendor, d.mac, d.ips.join(' '), d.ifname].join(' ').toLowerCase();
+        return S.query.split(/\s+/).every(function (w) { return hay.indexOf(w) !== -1; });
+    }
+
+    function gwState(g) {
+        var st = String(g.status_translated || g.status || '').toLowerCase();
+        var raw = String(g.status || '').toLowerCase();
+        if (raw === 'down' || raw === 'force_down' || st.indexOf('offline') !== -1) {
+            return 'crit';
+        }
+        return raw !== 'none' && raw !== 'online' && st !== 'online' ? 'warn' : 'ok';
+    }
+
+    function openAps() {
+        if (!AP) {
+            return;
+        }
+        AP.open({
+            t: t, post: postJson, copy: copyText,
+            aps: function () {                  // by the name it has on the map, when it has one of its own there
+                return S.aps.map(function (a) {
+                    var l = S.labels[S.apNode[a.id]];
+                    return l && l.name ? Object.assign({}, a, { name: l.name }) : a;
+                });
+            },
+            use: function (d) {                 // just connected: a device moved by hand was moved from its old place
+                var was = {};
+                Object.keys(S.pins).forEach(function (m) { was[m] = drawnUnder(m); });
+                S.apsAsked = null;
+                useAps(d);
+                var moved = Object.keys(was).filter(function (m) { return drawnUnder(m) !== was[m]; });
+                moved.forEach(function (m) { delete S.pins[m]; });
+                if (moved.length) {
+                    S.pinsDirty = true;
+                    if (!S.arrange) {
+                        saveLayout();
+                    }
+                }
+                renderAll();
+            },
+            reload: function () { return loadAps(true).then(renderAll); }
+        });
+    }
+
+    function renderShell() {
+        root.innerHTML =
+            '<div class="usn-toolbar">' +
+            '  <div class="usn-search"><i class="fa fa-magnifying-glass" aria-hidden="true"></i>' +
+            '    <input type="search" class="form-control" data-usn="query" placeholder="' + esc(t('search', 'Search')) + '" aria-label="' + esc(t('search', 'Search')) + '"></div>' +
+            '  <div class="usn-filters" data-usn="filters" role="tablist"></div>' +
+            '  <div class="usn-tools">' +
+            '    <label class="usn-switch"><input type="checkbox" data-usn="offline"> <span>' + esc(t('showOffline', 'Show offline')) + '</span></label>' +
+            '    <label class="usn-switch"><input type="checkbox" data-usn="live"> <span>' + esc(t('live', 'Live traffic')) + '</span></label>' +
+            '    <label class="usn-switch" title="' + esc(t('groupHint', 'Off: one list, with each device\'s network on its card')) + '"><input type="checkbox" data-usn="group"> <span>' +
+            esc(t('group', 'Group by network')) + '</span></label>' +
+            '    <button type="button" class="btn btn-default btn-sm usn-arrange-undo" data-usn="arrange-undo" hidden title="' +
+            esc(t('undoMoveHint', 'Undo the last move (Ctrl+Z)')) + '"><i class="fa fa-arrow-rotate-left"></i> ' + esc(t('undoMove', 'Undo')) + '</button>' +
+            '    <button type="button" class="btn btn-default btn-sm usn-arrange-reset" data-usn="arrange-reset" hidden>' +
+            '<i class="fa fa-rotate-left"></i> ' + esc(t('resetLayout', 'Reset layout')) + '</button>' +
+            '    <button type="button" class="btn btn-default btn-sm usn-auto-btn" data-usn="auto" title="' +
+            esc(t('autoHint', 'Arrange all devices automatically (clears any manual positions)')) + '"><i class="fa fa-wand-magic-sparkles"></i> <span>' +
+            esc(t('auto', 'Auto arrange')) + '</span></button>' +
+            '    <button type="button" class="btn btn-default btn-sm usn-arrange-btn" data-usn="arrange" aria-pressed="false" title="' +
+            esc(t('arrangeHint', 'Move devices on the map: drag them, or use the arrow keys')) + '"><i class="fa fa-up-down-left-right"></i> <span>' +
+            esc(t('arrange', 'Arrange')) + '</span></button>' +
+            '    <button type="button" class="btn btn-default btn-sm usn-aps-btn" data-usn="aps" hidden title="' +
+            esc(t('apsHint', 'Connect OpenWrt access points: Wi-Fi devices then find their own place')) + '"><i class="fa fa-wifi"></i> <span>' + esc(t('aps', 'Access points')) + '</span></button>' +
+            '    <button type="button" class="btn btn-default btn-sm" data-usn="refresh" title="' + esc(t('refresh', 'Refresh')) + '" aria-label="' + esc(t('refresh', 'Refresh')) + '"><i class="fa fa-arrows-rotate"></i></button>' +
+            '  </div>' +
+            '</div>' +
+            '<div class="usn-stats" data-usn="stats"><div class="usn-stats-tiles" data-usn="stats-tiles"></div>' + inetHtml() + '</div>' +
+            '<div class="usn-main">' +
+            '<aside class="usn-rail' + (S.railOpen ? '' : ' is-collapsed') + '" data-usn="rail" aria-label="' + esc(t('filters', 'Filters')) + '">' +
+            '  <button type="button" class="usn-rail-toggle" data-usn="rail-toggle" title="' + esc(t('filters', 'Filters')) + '" aria-label="' + esc(t('filters', 'Filters')) + '"><i class="fa fa-sliders" aria-hidden="true"></i></button>' +
+            '  <div class="usn-rail-body" data-usn="rail-body"></div>' +
+            '</aside>' +
+            '<div class="usn-topo" data-usn="topo" tabindex="0" role="group" aria-label="' + esc(t('mapLabel', 'Network map: drag to move, scroll to zoom')) + '">' +
+            '  <div class="usn-world" data-usn="world"><svg class="usn-wires" data-usn="wires" aria-hidden="true"></svg>' +
+            '    <div class="usn-zones" data-usn="zones"></div>' +
+            '    <div class="usn-nodes" data-usn="map"></div></div>' +
+            '  <div class="usn-pop" data-usn="pop" role="dialog" hidden></div>' +
+            '  <div class="usn-zoom" data-usn="zoom">' +
+            '    <button type="button" data-usn-zoom="fit" title="' + esc(t('fit', 'Show everything')) + '" aria-label="' + esc(t('fit', 'Show everything')) + '"><i class="fa fa-crosshairs"></i></button>' +
+            '    <span class="usn-zoom-pair"><button type="button" data-usn-zoom="in" title="' + esc(t('zoomIn', 'Zoom in')) + '" aria-label="' + esc(t('zoomIn', 'Zoom in')) + '"><i class="fa fa-plus"></i></button>' +
+            '    <button type="button" data-usn-zoom="out" title="' + esc(t('zoomOut', 'Zoom out')) + '" aria-label="' + esc(t('zoomOut', 'Zoom out')) + '"><i class="fa fa-minus"></i></button></span>' +
+            '  </div>' +
+            '</div>' +
+            '</div>' +
+            '<div class="usn-legend" aria-hidden="true">' +
+            '  <span class="is-cable"><i></i>' + esc(t('link_cable', 'Cable')) + '</span>' +
+            '  <span class="is-wifi"><i></i>' + esc(t('link_wifi', 'Wi-Fi')) + '</span>' +
+            '  <span class="is-net"><i></i>' + esc(t('link_net', 'Through the network')) + '</span></div>' +
+            '<aside class="usn-panel" data-usn="panel" role="dialog" aria-hidden="true"></aside>';
+
+        var q = root.querySelector('[data-usn="query"]');
+        q.addEventListener('input', function () {
+            S.query = q.value.trim().toLowerCase();
+            renderMap();
+        });
+        var off = root.querySelector('[data-usn="offline"]');
+        off.checked = S.showOffline;
+        off.addEventListener('change', function () {
+            S.showOffline = off.checked;
+            savePrefs();
+            renderAll();
+        });
+        var grp = root.querySelector('[data-usn="group"]');
+        grp.checked = S.group;
+        grp.addEventListener('change', function () {
+            S.group = grp.checked;
+            savePrefs();
+            renderMap();
+        });
+        var live = root.querySelector('[data-usn="live"]');
+        live.checked = S.live;
+        live.addEventListener('change', function () {
+            S.live = live.checked;
+            savePrefs();
+            if (S.live) {
+                pollTraffic();
+            } else {
+                clearTimeout(trafficTimer);
+                trafficTimer = null;
+                S.rates = {};
+                S.macRates = null;
+            }
+            updateRates();
+        });
+        root.querySelector('[data-usn="refresh"]').addEventListener('click', function () {
+            refresh(true);
+        });
+        root.querySelector('[data-usn="aps"]').addEventListener('click', openAps);
+        root.querySelector('[data-usn="arrange"]').addEventListener('click', function () {
+            setArrange(!S.arrange);
+        });
+        root.querySelector('[data-usn="arrange-undo"]').addEventListener('click', undoMove);
+        document.addEventListener('keydown', function (e) {
+            if (S.arrange && !S.mobile && (e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'z' || e.key === 'Z') &&
+                    !(e.target.closest && e.target.closest('input, textarea, select'))) {
+                e.preventDefault();
+                undoMove();
+            }
+        });
+        root.querySelector('[data-usn="arrange-reset"]').addEventListener('click', function () {
+            if (!Object.keys(S.pins).length) {
+                return;
+            }
+            pushUndo();
+            S.pins = {};
+            S.pinsDirty = true;
+            renderMap();
+            arrangeUi();
+        });
+        /* Auto arrange: drop every manual position and let the automatic layout
+           tidy the map; saves at once unless we are mid-Arrange (Done saves then) */
+        root.querySelector('[data-usn="auto"]').addEventListener('click', function () {
+            if (!Object.keys(S.pins).length) {
+                toast(t('autoAlready', 'The map is already arranged automatically.'), 'info');
+                return;
+            }
+            pushUndo();
+            S.pins = {};
+            S.pinsDirty = true;
+            renderMap();
+            arrangeUi();
+            if (!S.arrange) {
+                saveLayout().then(function (ok) {
+                    if (ok) {
+                        toast(t('autoArranged', 'Devices arranged automatically.'), 'info');
+                    }
+                });
+            }
+        });
+        window.addEventListener('beforeunload', function (e) {
+            if (S.pinsDirty || S.groupsDirty) {   // moves/groups not saved yet: the browser asks before leaving
+                e.preventDefault();
+                e.returnValue = '';
+            }
+        });
+        bindRail();
+        root.querySelector('[data-usn="filters"]').addEventListener('click', function (e) {
+            var b = e.target.closest ? e.target.closest('button[data-filter]') : null;
+            if (b) {
+                S.filter = b.getAttribute('data-filter');
+                renderAll();
+            }
+        });
+        root.querySelector('[data-usn="topo"]').addEventListener('click', function (e) {
+            if (S.suppressClick) {          // the end of a drag, not a click
+                S.suppressClick = false;
+                e.stopPropagation();
+                return;
+            }
+            if (!root.contains(e.target) || (e.target.closest && e.target.closest('[data-usn="zoom"]'))) {
+                return;
+            }
+            var lock = e.target.closest ? e.target.closest('[data-usn-block]') : null;
+            if (lock) {
+                e.stopPropagation();
+                toggleBlock(lock.getAttribute('data-usn-block'));
+                return;
+            }
+            var fold = e.target.closest ? e.target.closest('[data-usn-fold]') : null;
+            if (fold) {
+                var id = fold.getAttribute('data-usn-fold');
+                if (S.collapsed[id]) {
+                    delete S.collapsed[id];
+                } else {
+                    S.collapsed[id] = true;
+                }
+                savePrefs();
+                renderMap();
+                return;
+            }
+            var pop = e.target.closest ? e.target.closest('[data-usn="pop"]') : null;
+            if (pop) {
+                e.stopPropagation();
+                popClick(e);
+                return;
+            }
+            closePop();
+            var sock = e.target.closest ? e.target.closest('[data-usn-port]') : null;
+            if (sock) {
+                e.stopPropagation();
+                openPortCard(sock.getAttribute('data-usn-port'), e);
+                return;
+            }
+            var cab = e.target.closest && e.target.classList.contains('usn-link-hit') ? e.target.closest('[data-usn-cable]') : null;
+            if (cab) {
+                e.stopPropagation();
+                openCableMenu(cab.getAttribute('data-usn-cable'), e);
+                return;
+            }
+            var hitTile = e.target.closest ? e.target.closest('[data-mac]') : null;
+            if (hitTile) {
+                e.stopPropagation();
+                var mac = hitTile.getAttribute('data-mac');
+                /* Shift/Ctrl/Cmd-click picks a device for a group instead of opening it */
+                if (e.shiftKey || e.ctrlKey || e.metaKey) {
+                    if (S.pick[mac]) {
+                        delete S.pick[mac];
+                    } else {
+                        S.pick[mac] = true;
+                    }
+                    renderRail();
+                    applyDim();
+                    return;
+                }
+                openDevice(mac);
+            }
+        });
+        root.querySelector('[data-usn="topo"]').addEventListener('keydown', function (e) {
+            var sock = e.target.closest ? e.target.closest('[data-usn-port]') : null;
+            if (sock && (e.key === 'Enter' || e.key === ' ')) {
+                e.preventDefault();
+                e.stopPropagation();
+                openPortCard(sock.getAttribute('data-usn-port'), null);
+            } else if (e.key === 'Escape' && S.pop) {
+                e.stopPropagation();
+                closePop(true);
+            } else if (S.arrange && !S.mobile && e.key.indexOf('Arrow') === 0) {
+                var tl = e.target.closest ? e.target.closest('.usn-tile[data-mac]') : null;
+                if (tl) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    keyMove(tl.getAttribute('data-mac'), e.key, e.shiftKey);
+                }
+            }
+        });
+        document.addEventListener('click', function (e) {
+            if (S.pop && !(e.target.closest && e.target.closest('[data-usn="pop"]')) && !root.querySelector('[data-usn="topo"]').contains(e.target)) {
+                closePop();
+            }
+        });
+        document.addEventListener('visibilitychange', function () {
+            root.classList.toggle('usn-paused', document.hidden);
+        });
+        bindCanvas();
+        bindPanel();
+        /* a click anywhere else closes the panel */
+        document.addEventListener('click', function (e) {
+            var p = panelEl();
+            if (S.selected && p && document.contains(e.target) && !p.contains(e.target) &&
+                    !(e.target.closest && e.target.closest('[data-mac], .usn-toast, .modal'))) {
+                closePanel();
+            }
+        });
+        if (window.ResizeObserver) {         // the page got narrower or wider (sidebar folded)
+            new ResizeObserver(function () {
+                /* the view nobody moved yet follows the canvas (the Internet strip
+                   arrives after the first view and takes some of its height) */
+                if (!S.mobile && S.view && S.view === S.autoView) {
+                    firstView();
+                } else if (!S.mobile && S.view && !viewShowsSomething()) {
+                    fitView(false);
+                }
+            }).observe(root.querySelector('[data-usn="topo"]'));
+        }
+        var resizeTimer = null;
+        window.addEventListener('resize', function () {
+            clearTimeout(resizeTimer);
+            resizeTimer = setTimeout(function () {
+                if (isMobile() !== S.mobile) {
+                    renderMap();            // phone <-> desktop: the other view
+                } else {
+                    sizeCanvas();
+                }
+            }, 120);
+        });
+        root.querySelector('[data-usn="topo"]').addEventListener('keydown', function (e) {
+            if ((e.key === 'Enter' || e.key === ' ') && e.target.hasAttribute && e.target.hasAttribute('data-mac')) {
+                e.preventDefault();
+                openDevice(e.target.getAttribute('data-mac'));
+            }
+        });
+    }
+
+    /* ------------------------------------------------------------ the left rail
+     * Rich, multi-facet filtering layered over the structural filter (S.filter). The rail never
+     * re-lays-out the tree; it dims non-matching tiles with a CSS class (opacity only, GPU-cheap),
+     * so filtering many devices stays calm and light — the UniFi feel the user asked for.
+     */
+
+    /* is a device on Wi-Fi? (the access points, or a hand-set Wi-Fi link say so) */
+    function isWifi(mac) {
+        if (AP && wifiOf(mac)) {
+            return true;
+        }
+        var l = S.labels[mac];
+        return !!(l && l.link === 'wifi');
+    }
+    /* the active facets on one axis (an object of keys), or null when none are set */
+    function facetSet(axis) {
+        var f = S.facets[axis];
+        if (!f) {
+            return null;
+        }
+        var keys = Object.keys(f).filter(function (k) { return f[k]; });
+        return keys.length ? keys : null;
+    }
+
+    /* does a device pass every rail facet that has a selection? (AND across axes, OR within one) */
+    function passesFacets(d) {
+        var mac = d.mac;
+        var st = facetSet('status');
+        if (st && !((st.indexOf('online') !== -1 && d.online) || (st.indexOf('offline') !== -1 && !d.online))) {
+            return false;
+        }
+        var cl = facetSet('client');
+        if (cl) {
+            var wifi = isWifi(mac);
+            if (!((cl.indexOf('wifi') !== -1 && wifi) || (cl.indexOf('wired') !== -1 && !wifi))) {
+                return false;
+            }
+        }
+        var vl = facetSet('vlan');
+        if (vl && vl.indexOf(d.ifid || 'other') === -1) {
+            return false;
+        }
+        var lb = facetSet('label');
+        if (lb) {
+            var l = S.labels[mac];
+            var color = (l && l.color) || '';
+            if (lb.indexOf(color || 'none') === -1) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    function anyFacet() {
+        return ['status', 'client', 'vlan', 'label'].some(function (a) { return facetSet(a); });
+    }
+
+    /* the branch (this node, its ancestors and descendants) kept lit by Spotlight */
+    function spotlightSet() {
+        if (!S.spotlight) {
+            return null;
+        }
+        var seeds = Object.keys(S.pick).filter(function (m) { return S.pick[m]; });
+        if (!seeds.length && S.selected) {
+            seeds = [S.selected];
+        }
+        if (!seeds.length) {
+            return {};             // spotlight on, nothing chosen: dim nothing special (handled by caller)
+        }
+        var lit = {};
+        seeds.forEach(function (m) {
+            lit[m] = true;
+            Object.keys(ancestors(m)).forEach(function (a) { lit[a] = true; });
+            Object.keys(descendants(m)).forEach(function (a) { lit[a] = true; });
+        });
+        return lit;
+    }
+
+    /* mark tiles dim/lit from the rail facets and Spotlight (no re-layout; opacity only) */
+    function applyDim() {
+        var facetsOn = anyFacet();
+        var spot = spotlightSet();
+        var spotOn = S.spotlight && spot && Object.keys(spot).length > 0;
+        root.querySelectorAll('.usn-tile[data-mac]').forEach(function (el) {
+            var mac = el.getAttribute('data-mac');
+            var d = S.devices[mac];
+            var dim = false;
+            if (d && facetsOn && !passesFacets(d)) {
+                dim = true;
+            }
+            if (spotOn && !spot[mac]) {
+                dim = true;
+            }
+            el.classList.toggle('usn-dim', dim);
+            el.classList.toggle('usn-pick', !!S.pick[mac]);
+        });
+        /* a dimmed device dims its wire too, so a filtered branch reads as one */
+        root.querySelectorAll('.usn-link[data-usn-cable]').forEach(function (g) {
+            var mac = g.getAttribute('data-usn-cable');
+            var el = root.querySelector('.usn-tile[data-mac="' + (mac || '').replace(/"/g, '') + '"]');
+            g.classList.toggle('usn-dim', !!(el && el.classList.contains('usn-dim')));
+        });
+    }
+
+    var RAIL_SECTIONS = ['status', 'client', 'vlan', 'label'];
+
+    function railCounts() {
+        var c = { status: { online: 0, offline: 0 }, client: { wired: 0, wifi: 0 }, vlan: {}, label: {} };
+        Object.keys(S.devices).forEach(function (m) {
+            var d = S.devices[m];
+            if (!S.showOffline && !d.online) {
+                return;
+            }
+            c.status[d.online ? 'online' : 'offline'] += 1;
+            c.client[isWifi(m) ? 'wifi' : 'wired'] += 1;
+            var vk = d.ifid || 'other';
+            c.vlan[vk] = (c.vlan[vk] || 0) + 1;
+            var l = S.labels[m];
+            var ck = (l && l.color) || 'none';
+            c.label[ck] = (c.label[ck] || 0) + 1;
+        });
+        return c;
+    }
+
+    function railCheck(axis, key, label, count, color) {
+        var on = !!(S.facets[axis] && S.facets[axis][key]);
+        var swatch = color ? '<span class="usn-rail-swatch" style="background:' + CABLE_COLORS[color] + '"></span>' : '';
+        return '<label class="usn-rail-item' + (on ? ' is-on' : '') + '">' +
+            '<input type="checkbox" data-usn-facet="' + esc(axis) + '" data-usn-key="' + esc(key) + '"' + (on ? ' checked' : '') + '>' +
+            swatch + '<span class="usn-rail-label">' + esc(label) + '</span>' +
+            '<span class="usn-rail-count">' + count + '</span></label>';
+    }
+
+    function railSection(axis, title, inner) {
+        var shut = !!S.railShut[axis];
+        return '<section class="usn-rail-sec' + (shut ? ' is-shut' : '') + '">' +
+            '<button type="button" class="usn-rail-head" data-usn-sec="' + esc(axis) + '" aria-expanded="' + !shut + '">' +
+            '<span>' + esc(title) + '</span><i class="fa fa-chevron-down" aria-hidden="true"></i></button>' +
+            '<div class="usn-rail-items">' + inner + '</div></section>';
+    }
+
+    function renderRail() {
+        var body = root.querySelector('[data-usn="rail-body"]');
+        var rail = root.querySelector('[data-usn="rail"]');
+        if (!body || !rail) {
+            return;
+        }
+        rail.classList.toggle('is-collapsed', !S.railOpen);
+        var c = railCounts();
+        var html = '';
+        /* Spotlight toggle, at the top like the reference */
+        html += '<div class="usn-rail-spot"><label class="usn-switch usn-rail-switch"><span>' + esc(t('spotlight', 'Spotlight selection')) + '</span>' +
+            '<input type="checkbox" data-usn="spotlight"' + (S.spotlight ? ' checked' : '') + '></label></div>';
+        html += railSection('status', t('status', 'Status'),
+            railCheck('status', 'online', t('online', 'Online'), c.status.online) +
+            railCheck('status', 'offline', t('offline', 'Offline'), c.status.offline));
+        html += railSection('client', t('clients', 'Client devices'),
+            railCheck('client', 'wired', t('wired', 'Wired'), c.client.wired) +
+            railCheck('client', 'wifi', t('wifi', 'Wi-Fi'), c.client.wifi));
+        var vlans = S.interfaces.filter(function (i) { return !i.uplink; }).map(function (i) {
+            return railCheck('vlan', i.id, i.name + (i.vlan ? ' · VLAN ' + i.vlan : ''), c.vlan[i.id] || 0);
+        }).join('');
+        if (c.vlan.other) {
+            vlans += railCheck('vlan', 'other', t('upstream', 'Other'), c.vlan.other);
+        }
+        html += railSection('vlan', t('vlans', 'Networks / VLANs'), vlans +
+            '<label class="usn-rail-item usn-rail-opt"><input type="checkbox" data-usn="groupByVlan"' + (S.groupByVlan ? ' checked' : '') + '>' +
+            '<span class="usn-rail-label">' + esc(t('zoneByVlan', 'Draw a zone per network')) + '</span></label>');
+        var colors = Object.keys(c.label).filter(function (k) { return k !== 'none'; });
+        if (colors.length) {
+            html += railSection('label', t('labels', 'Labels'), colors.map(function (col) {
+                return railCheck('label', col, CABLE_NAMES[col] || col, c.label[col], col);
+            }).join(''));
+        }
+        /* saved groups live at the bottom of the rail (Milestone 3) */
+        html += groupsRailHtml();
+        setHtml(body, html);
+    }
+
+    /* ------------------------------------------------------------ saved groups & zones
+     * A group is a name + colour + member MACs. Its soft zone is a rounded box behind the members'
+     * tiles (a bounding box with padding). VLAN auto-zones do the same per network. Zones are plain
+     * absolutely-positioned divs in their own layer — no per-frame work, so they stay cheap.
+     */
+    function groupSave() {
+        var payload = S.groups.map(function (g) {
+            return { name: g.name, color: g.color, members: g.members };
+        });
+        return postJson('/api/vantage/networkmap/saveGroups', { groups: payload }).then(function (res) {
+            if (!res || res.result !== 'saved') {
+                toast((res && (res.error || res.errorMessage)) || t('saveError', 'Could not save. Try again.'), 'error');
+                return false;
+            }
+            S.groupsDirty = false;
+            return true;
+        });
+    }
+
+    /* the bounding box (world coords) of a set of macs that are on the map, padded, or null */
+    function membersBox(macs) {
+        var L = S.layout;
+        if (!L) {
+            return null;
+        }
+        var x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity, n = 0;
+        macs.forEach(function (mac) {
+            var nd = L.nodes.filter(function (q) { return q.kind === 'dev' && q.d.mac === mac; })[0];
+            if (!nd) {
+                return;
+            }
+            n += 1;
+            x1 = Math.min(x1, nd.x);
+            y1 = Math.min(y1, nd.y);
+            x2 = Math.max(x2, nd.x + nd.w);
+            y2 = Math.max(y2, nd.y + nd.h);
+        });
+        if (!n) {
+            return null;
+        }
+        var PAD_Z = 16;
+        return { x: x1 - PAD_Z, y: y1 - PAD_Z - 16, w: x2 - x1 + PAD_Z * 2, h: y2 - y1 + PAD_Z * 2 + 16 };
+    }
+
+    function zoneHtml(key, name, color, box) {
+        return '<div class="usn-zone" data-usn-zone="' + esc(key) + '" style="left:' + box.x.toFixed(0) + 'px;top:' + box.y.toFixed(0) +
+            'px;width:' + box.w.toFixed(0) + 'px;height:' + box.h.toFixed(0) + 'px;--usn-zone:' + (CABLE_COLORS[color] || color) + '">' +
+            '<span class="usn-zone-tag">' + esc(name) + '</span></div>';
+    }
+
+    function drawZones() {
+        var layer = root.querySelector('[data-usn="zones"]');
+        if (!layer || S.mobile) {
+            if (layer) {
+                layer.innerHTML = '';
+            }
+            return;
+        }
+        var html = '';
+        /* VLAN auto-zones first (behind), then the saved groups on top */
+        if (S.groupByVlan) {
+            S.interfaces.filter(function (i) { return !i.uplink; }).forEach(function (i, idx) {
+                var macs = Object.keys(S.devices).filter(function (m) { return S.devices[m].ifid === i.id && matches(S.devices[m]); });
+                var box = membersBox(macs);
+                if (box) {
+                    html += zoneHtml('vlan:' + i.id, i.name, AUTO_COLORS[idx % AUTO_COLORS.length], box);
+                }
+            });
+        }
+        S.groups.forEach(function (g) {
+            var box = membersBox(g.members.filter(function (m) { return S.devices[m] && matches(S.devices[m]); }));
+            if (box) {
+                html += zoneHtml('group:' + g.id, g.name, g.color, box);
+            }
+        });
+        setHtml(layer, html);
+    }
+
+    function groupsRailHtml() {
+        var picks = Object.keys(S.pick).filter(function (m) { return S.pick[m]; }).length;
+        var list = S.groups.map(function (g) {
+            var live = g.members.filter(function (m) { return S.devices[m]; }).length;
+            return '<div class="usn-group-row" data-usn-group-id="' + esc(g.id) + '">' +
+                '<span class="usn-rail-swatch" style="background:' + CABLE_COLORS[g.color] + '"></span>' +
+                '<button type="button" class="usn-group-pick" data-usn-group-spot="' + esc(g.id) + '" title="' +
+                esc(t('groupSpot', 'Show only this group')) + '"><span class="usn-group-name2">' + esc(g.name) + '</span>' +
+                '<span class="usn-rail-count">' + live + '</span></button>' +
+                '<button type="button" class="usn-group-del" data-usn-group-del="' + esc(g.id) + '" title="' +
+                esc(t('groupDelete', 'Delete group')) + '" aria-label="' + esc(t('groupDelete', 'Delete group')) + '"><i class="fa fa-trash-can" aria-hidden="true"></i></button>' +
+                '</div>';
+        }).join('');
+        var create = picks ?
+            '<button type="button" class="btn btn-primary btn-sm usn-group-new" data-usn-group-new="1"><i class="fa fa-plus"></i> ' +
+                esc(t('groupNew', 'New group from selection')) + ' (' + picks + ')</button>' +
+            '<button type="button" class="btn btn-default btn-sm usn-group-clear" data-usn-group-clearpick="1">' + esc(t('clear', 'Clear')) + '</button>' :
+            '<p class="usn-rail-hint">' + esc(t('groupHintPick', 'Shift- or Ctrl-click devices on the map to select, then make a group.')) + '</p>';
+        return railSection('groups', t('savedGroups', 'Saved groups'),
+            (list || '<p class="usn-rail-hint">' + esc(t('noGroups', 'No saved groups yet.')) + '</p>') +
+            '<div class="usn-group-actions">' + create + '</div>');
+    }
+
+    function groupSpotlight(id) {
+        var g = S.groups.filter(function (x) { return x.id === id; })[0];
+        if (!g) {
+            return;
+        }
+        S.pick = {};
+        g.members.forEach(function (m) { if (S.devices[m]) { S.pick[m] = true; } });
+        S.spotlight = true;
+        var sw = root.querySelector('[data-usn="spotlight"]');
+        if (sw) {
+            sw.checked = true;
+        }
+        savePrefs();
+        renderRail();
+        applyDim();
+    }
+
+    function groupCreate() {
+        var picks = Object.keys(S.pick).filter(function (m) { return S.pick[m] && S.devices[m]; });
+        if (!picks.length) {
+            return;
+        }
+        var name = (window.prompt(t('groupNamePrompt', 'Name this group:'), t('groupDefault', 'Group') + ' ' + (S.groups.length + 1)) || '').trim();
+        if (!name) {
+            return;
+        }
+        name = name.replace(/[~;|\x00-\x1f]/g, '').slice(0, 48) || (t('groupDefault', 'Group') + ' ' + (S.groups.length + 1));
+        var color = AUTO_COLORS[S.groups.length % AUTO_COLORS.length];
+        S.groups.push({ id: 'g' + Date.now().toString(36), name: name, color: color, members: picks });
+        S.pick = {};
+        S.groupsDirty = true;
+        renderRail();
+        drawZones();
+        applyDim();
+        groupSave().then(function (ok) {
+            if (ok) {
+                toast(t('groupSaved', 'Group saved.'), 'info');
+            }
+        });
+    }
+
+    function groupDelete(id) {
+        S.groups = S.groups.filter(function (g) { return g.id !== id; });
+        S.groupsDirty = true;
+        renderRail();
+        drawZones();
+        groupSave();
+    }
+
+    function groupRailClick(e) {
+        var el = e.target.closest ? e.target : null;
+        var make = e.target.closest ? e.target.closest('[data-usn-group-new]') : null;
+        if (make) {
+            groupCreate();
+            return;
+        }
+        var clear = e.target.closest ? e.target.closest('[data-usn-group-clearpick]') : null;
+        if (clear) {
+            S.pick = {};
+            renderRail();
+            applyDim();
+            return;
+        }
+        var del = e.target.closest ? e.target.closest('[data-usn-group-del]') : null;
+        if (del) {
+            groupDelete(del.getAttribute('data-usn-group-del'));
+            return;
+        }
+        var spot = e.target.closest ? e.target.closest('[data-usn-group-spot]') : null;
+        if (spot) {
+            groupSpotlight(spot.getAttribute('data-usn-group-spot'));
+        }
+    }
+
+    /* one delegated set of handlers on the rail: it survives the body being re-rendered */
+    function bindRail() {
+        var rail = root.querySelector('[data-usn="rail"]');
+        if (!rail) {
+            return;
+        }
+        rail.addEventListener('change', function (e) {
+            var t2 = e.target;
+            if (t2.getAttribute('data-usn') === 'spotlight') {
+                S.spotlight = t2.checked;
+                savePrefs();
+                applyDim();
+                return;
+            }
+            if (t2.getAttribute('data-usn') === 'groupByVlan') {
+                S.groupByVlan = t2.checked;
+                savePrefs();
+                drawZones();
+                return;
+            }
+            var axis = t2.getAttribute('data-usn-facet');
+            if (axis) {
+                var key = t2.getAttribute('data-usn-key');
+                S.facets[axis] = S.facets[axis] || {};
+                if (t2.checked) {
+                    S.facets[axis][key] = true;
+                } else {
+                    delete S.facets[axis][key];
+                }
+                t2.closest('.usn-rail-item').classList.toggle('is-on', t2.checked);
+                applyDim();
+            }
+        });
+        rail.addEventListener('click', function (e) {
+            var tg = e.target.closest ? e.target.closest('[data-usn="rail-toggle"]') : null;
+            if (tg) {
+                S.railOpen = !S.railOpen;
+                savePrefs();
+                rail.classList.toggle('is-collapsed', !S.railOpen);
+                return;
+            }
+            var head = e.target.closest ? e.target.closest('[data-usn-sec]') : null;
+            if (head) {
+                var sec = head.getAttribute('data-usn-sec');
+                if (S.railShut[sec]) {
+                    delete S.railShut[sec];
+                } else {
+                    S.railShut[sec] = true;
+                }
+                savePrefs();
+                head.closest('.usn-rail-sec').classList.toggle('is-shut', !!S.railShut[sec]);
+                head.setAttribute('aria-expanded', !S.railShut[sec]);
+                return;
+            }
+            groupRailClick(e);
+        });
+    }
+
+    function renderFilters() {
+        var box = root.querySelector('[data-usn="filters"]');
+        if (!box) {
+            return;
+        }
+        var lans = S.interfaces.filter(function (i) { return !i.uplink; });
+        var nBlocked = blockedCount();
+        if (S.filter !== 'all' && !(S.filter === 'blocked' && nBlocked) && !S.interfaces.some(function (i) { return i.id === S.filter; })) {
+            S.filter = 'all';
+        }
+        var html = '<button type="button" role="tab" data-filter="all" class="' + (S.filter === 'all' ? 'is-active' : '') +
+            '" aria-selected="' + (S.filter === 'all') + '">' + esc(t('all', 'All')) + '</button>';
+        lans.forEach(function (i) {
+            var on = S.filter === i.id;
+            html += '<button type="button" role="tab" data-filter="' + esc(i.id) + '" class="' + (on ? 'is-active' : '') +
+                '" aria-selected="' + on + '">' + esc(i.name) + '</button>';
+        });
+        if (nBlocked) {
+            html += '<button type="button" role="tab" data-filter="blocked" class="usn-filter-blocked' + (S.filter === 'blocked' ? ' is-active' : '') +
+                '" aria-selected="' + (S.filter === 'blocked') + '"><i class="fa fa-lock" aria-hidden="true"></i> ' +
+                esc(t('blocked', 'Blocked')) + ' ' + nBlocked + '</button>';
+        }
+        setHtml(box, html);
+    }
+
+    function blockedCount() {
+        return Object.keys(S.blocked).filter(function (m) { return S.blocked[m]; }).length;
+    }
+
+    function renderStats() {
+        var box = root.querySelector('[data-usn="stats-tiles"]');
+        if (!box) {
+            return;
+        }
+        var macs = Object.keys(S.devices);
+        var online = macs.filter(function (m) { return S.devices[m].online; }).length;
+        var lans = S.interfaces.filter(function (i) { return !i.uplink; });
+        var gwOk = S.gateways.filter(function (g) {
+            var s = String(g.status || '').toLowerCase();
+            return s === 'none' || s === 'online';
+        }).length;
+        setHtml(box,
+            stat('fa-laptop', t('devices', 'Devices'), online + ' <small>' + esc(t('online', 'online').toLowerCase()) + '</small>',
+                (macs.length - online) + ' ' + esc(t('offline', 'offline').toLowerCase()) +
+                (blockedCount() ? ' · <span class="usn-stat-blocked"><i class="fa fa-lock" aria-hidden="true"></i> ' + blockedCount() + ' ' +
+                    esc(t('blocked', 'Blocked').toLowerCase()) + '</span>' : '')) +
+            stat('fa-sitemap', t('networks', 'Networks'), String(lans.length),
+                lans.map(function (i) { return esc(i.name); }).join(' · ')) +
+            (S.inet !== false ? '' : stat('fa-globe', t('gateways', 'Gateways'), S.gateways.length ? (gwOk + ' <small>/ ' + S.gateways.length + '</small>') : '&mdash;',
+                S.gateways.map(function (g) { return esc(g.name); }).join(' · ')) +
+            stat('fa-gauge-high', t('traffic', 'Traffic'), '<span data-usn-total>&mdash;</span>',
+                '<i class="fa fa-arrow-down"></i> / <i class="fa fa-arrow-up"></i>' +
+                (S.updated ? ' · ' + esc(t('updated', 'Updated')) + ' ' + esc(S.updated.toLocaleTimeString()) : ''), 'usn-stat-traffic')));
+        updateRates();
+    }
+
+
+    /* ------------------------------------------------------------ Internet strip
+     * The top of the map: how the Internet is doing (the same grade as the dashboard's
+     * Internet card), the live speed with a small moving graph, and the day: data, peak,
+     * uptime and last reboot, connections, blocked, outages. From /api/vantage/internet/
+     * status (every 30 s) and the core's interface counters (every 2 s, speedgraph.js).
+     * Without that API (an older install, no privilege) the old Gateways and Traffic
+     * tiles stay.
+     */
+    function inetHtml() {
+        var fact = function (k, icon, name, href) {
+            return '<a class="usn-fact" data-usn-i="' + k + '" href="' + href + '"><i class="fa ' + icon + '" aria-hidden="true"></i>' +
+                '<span><small>' + esc(name) + '</small><b>&ndash;</b></span></a>';
+        };
+        return '<section class="usn-inet is-unknown" data-usn="inet" aria-label="' + esc(t('internet', 'Internet')) + '">' +
+            '<a class="usn-inet-health" href="/ui/routing/configuration"><span class="usn-inet-orb"><i class="fa fa-globe" aria-hidden="true"></i></span>' +
+            '<span class="usn-inet-word"><small>' + esc(t('internet', 'Internet')) + '</small><b data-usn-i="grade">&hellip;</b><em data-usn-i="sub"></em></span></a>' +
+            '<div class="usn-inet-live"><div class="usn-inet-rates">' +
+            '<span class="is-dl"><i class="fa fa-arrow-down" aria-hidden="true"></i><b data-usn-i="rx">&ndash;</b></span>' +
+            '<span class="is-ul"><i class="fa fa-arrow-up" aria-hidden="true"></i><b data-usn-i="tx">&ndash;</b></span></div>' +
+            '<canvas class="usn-inet-spark" aria-hidden="true"></canvas></div>' +
+            '<div class="usn-inet-facts">' +
+            fact('today', 'fa-cloud-arrow-down', t('data24', 'Data, 24 h'), '/ui/diagnostics/systemhealth') +
+            fact('alltime', 'fa-database', t('allTime', 'All time'), '/ui/diagnostics/systemhealth') +
+            fact('peak', 'fa-bolt', t('peak', 'Peak'), '/ui/diagnostics/systemhealth') +
+            fact('latency', 'fa-stopwatch', t('latency', 'Latency'), '/ui/routing/configuration') +
+            fact('uptime', 'fa-power-off', t('uptime', 'Uptime'), '/ui/core/dashboard') +
+            fact('states', 'fa-arrow-right-arrow-left', t('connections', 'Connections'), '/ui/diagnostics/firewall/states') +
+            fact('blocked', 'fa-shield-halved', t('blocked24', 'Blocked, 24 h'), '/ui/diagnostics/firewall/log') +
+            fact('outages', 'fa-plug-circle-xmark', t('outages', 'Outages, 24 h'), '/ui/diagnostics/systemhealth') +
+            '</div></section>';
+    }
+
+    var inet = { graph: null, stop: null, key: '', shown: {}, timer: null };
+
+    function inetStart() {
+        var U = window.VantageSpeed;
+        var el = root.querySelector('[data-usn="inet"]');
+        if (!el || inet.timer) {
+            return;
+        }
+        var pull = function () {
+            if (document.hidden) {
+                return;
+            }
+            fetchJson('/api/vantage/internet/status').then(function (d) {
+                if (!d || !d.ok) {
+                    if (S.inet !== false) {
+                        S.inet = false;
+                        el.hidden = true;
+                        renderStats();
+                    }
+                    return;
+                }
+                var back = S.inet === false;
+                S.inet = d;
+                el.hidden = false;
+                if (back) {
+                    renderStats();
+                }
+                inetPaint(d);
+                if (U && !inet.graph) {
+                    var c = el.querySelector('canvas');
+                    inet.graph = new U.Graph(c, { labels: false, window: 60000 });
+                    inet.stop = U.poll(function () { return inet.key; }, function (tm, rx, tx) {
+                        inet.graph.push(tm, rx, tx);
+                        inetTween('rx', rx);
+                        inetTween('tx', tx);
+                        el.classList.add('is-live');
+                    });
+                }
+            });
+        };
+        pull();
+        inet.timer = setInterval(pull, 30000);
+        document.addEventListener('visibilitychange', function () {
+            if (!document.hidden) {
+                pull();
+            }
+        });
+    }
+
+    function inetTween(k, to) {
+        var U = window.VantageSpeed;
+        var b = root.querySelector('[data-usn-i="' + k + '"]');
+        if (!b || !U) {
+            return;
+        }
+        var from = inet.shown[k] || 0;
+        inet.shown[k] = to;
+        if (reduceMotion() || document.hidden) {
+            b.textContent = U.fmtBits(to);
+            return;
+        }
+        var t0 = performance.now();
+        var step = function (now) {
+            var u = Math.min(1, (now - t0) / 700);
+            var e = 1 - Math.pow(1 - u, 3);
+            b.textContent = U.fmtBits(from + (to - from) * e);
+            if (u < 1 && inet.shown[k] === to) {
+                requestAnimationFrame(step);
+            }
+        };
+        requestAnimationFrame(step);
+    }
+
+    function inetPaint(d) {
+        var U = window.VantageSpeed || { fmtBytes: String, fmtBits: String, fmtDur: String };
+        var el = root.querySelector('[data-usn="inet"]');
+        var q = function (k) { return el.querySelector('[data-usn-i="' + k + '"]'); };
+        var setFact = function (k, val, title, cls) {
+            var a = q(k);
+            if (!a) {
+                return;
+            }
+            a.querySelector('b').textContent = val;
+            a.title = title || '';
+            a.classList.remove('is-ok', 'is-warn', 'is-crit');
+            if (cls) {
+                a.classList.add(cls);
+            }
+        };
+        var h = d.health || {}, day = d.day || {}, wan = d.wan || {}, fw = d.firewall || {}, sys = d.system || {};
+        inet.key = wan.if || '';
+        var grade = h.grade || 'unknown';
+        ['excellent', 'good', 'online', 'unstable', 'down', 'unknown'].forEach(function (g) { el.classList.toggle('is-' + g, g === grade); });
+        var words = { excellent: t('gExcellent', 'Excellent'), good: t('gGood', 'Good'), online: t('gOnline', 'Online'), unstable: t('gUnstable', 'Unstable'), down: t('gDown', 'Down') };
+        q('grade').textContent = words[grade] || t('checking', 'Checking…');
+        var sub = [wan.name || wan.dev || ''];
+        if (h.delay !== null && h.delay !== undefined) {
+            sub.push(h.delay + ' ms');
+        }
+        if (h.loss !== null && h.loss !== undefined) {
+            sub.push(h.loss + '% ' + t('lossShort', 'loss'));
+        }
+        q('sub').textContent = sub.filter(Boolean).join(' · ');
+        /* down is the figure, up sits by the label: both fit a quarter of the strip */
+        var upBy = function (k, name, tx) {
+            var a = q(k);
+            if (a) {
+                a.querySelector('small').textContent = name + (tx === null ? '' : ' · ↑ ' + U.fmtBytes(tx));
+            }
+        };
+        setFact('today', '↓ ' + U.fmtBytes(day.rx), t('data24Tip', 'Downloaded and uploaded in the last 24 hours'));
+        upBy('today', t('data24', 'Data, 24 h'), day.tx || 0);
+        var tot = d.total;
+        if (tot) {
+            var since = tot.since ? new Date(tot.since * 1000).toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+            upBy('alltime', t('allTime', 'All time'), tot.tx);
+            setFact('alltime', '↓ ' + U.fmtBytes(tot.rx),
+                (tot.source === 'history' ? t('allTimeHistory', 'Since %s, from Reporting › Health history') : t('allTimeOwn', 'Since %s, counted locally')).replace('%s', since));
+        } else {
+            setFact('alltime', '–', t('allTimeSoon', 'Starts with the next sample'));
+        }
+        var dly = day.delay_avg;
+        setFact('latency', dly !== null && dly !== undefined ? dly + ' ms' : '–',
+            dly !== null && dly !== undefined ? t('avg24', 'Average, last 24 hours') : (wan.monitored === false ? t('turnOnMonitor', 'Turn on gateway monitoring') : ''));
+        var pk = day.peak_rx || {};
+        setFact('peak', U.fmtBits(pk.bps), pk.t ? t('peakAt', 'Busiest minute') + ': ' + new Date(pk.t * 1000).toLocaleString() : '');
+        setFact('uptime', sys.uptime ? U.fmtDur(sys.uptime) : '–', sys.boot ? t('lastReboot', 'Last reboot') + ': ' + new Date(sys.boot * 1000).toLocaleString() : '');
+        var pct = fw.limit ? fw.states / fw.limit * 100 : 0;
+        setFact('states', fw.states !== null && fw.states !== undefined ? Number(fw.states).toLocaleString() : '–',
+            fw.limit ? (pct < 0.1 ? '<0.1' : pct.toFixed(1)) + '% ' + t('ofLimit', 'of the limit') + ' · ' + (fw.new_per_s || 0) + ' ' + t('newPerS', 'new / s') : '');
+        setFact('blocked', Number(fw.blocked_24h || 0).toLocaleString(), t('blockedTip', 'Packets the firewall blocked in the last 24 hours'));
+        var outs = Array.isArray(day.outages) ? day.outages : [];
+        setFact('outages', String(outs.length), outs.length ? U.fmtDur(day.outage_secs) + ' ' + t('offline', 'offline').toLowerCase() : t('noOutage', 'Always online'),
+            outs.length ? 'is-crit' : 'is-ok');
+    }
+
+    function stat(icon, title, value, sub, cls) {
+        return '<div class="usn-stat' + (cls ? ' ' + cls : '') + '"><div class="usn-stat-icon"><i class="fa ' + icon + '" aria-hidden="true"></i></div>' +
+            '<div class="usn-stat-body"><div class="usn-stat-title">' + esc(title) +
+            (cls === 'usn-stat-traffic' ? '<span class="usn-live-dot" aria-hidden="true"></span>' : '') + '</div>' +
+            '<div class="usn-stat-value">' + value + '</div><div class="usn-stat-sub">' + (sub || '&nbsp;') + '</div></div></div>';
+    }
+
+    /*
+     * Connectors are small SVGs laid over the board, one per link, each on its
+     * own compositor layer so a moving link repaints only its own few pixels:
+     *   Internet -> firewall, firewall -> each network card (a curve), and
+     *   network card -> its device lane.
+     * Live data flow is a "string" of dots along each link: download dots
+     * (accent) travel towards the devices, upload dots (green) travel back.
+     * The dots move by animating stroke-dashoffset with the Web Animations
+     * API; the traffic rate sets the speed through updatePlaybackRate(), so a
+     * speed change never makes the string jump. Idle links stay a plain line.
+     */
+    var DOT_GAP = 30;          /* px from streak to streak along a lane (dash + gap in the CSS) */
+    var LANE = 2.6;            /* px from the centre line to each lane */
+
+    function flowSpeed(bps) {
+        /* Only genuinely active wires animate (calmer, UniFi-OS-like, far less CPU
+           with many devices): idle/trickle links stay static and just get the
+           is-on / is-busy styling. Raised from 8 kbit/s to ~250 kbit/s. */
+        if (!(bps > 256000)) {
+            return 0;
+        }
+        /* 1 Mbit/s ~2.25x, 100 Mbit/s ~3.75x */
+        return Math.max(0.6, Math.min(3.2, Math.log10(bps / 1000) * 0.7));
+    }
+
+    function reduceMotion() {
+        try {
+            return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    /*
+     * Static wires (lightweight). The old moving-dots animation animated
+     * stroke-dashoffset on every active link, which forced Firefox to
+     * re-rasterise the whole full-canvas wires SVG layer every frame — up to
+     * ~400% GPU. We now only mark a link "on" when it carries real traffic
+     * (static styling, no per-frame repaint). Active-link motion, if ever
+     * wanted back, should be a few small compositor-layer dots, not an SVG
+     * stroke animation.
+     */
+    function drivePath(path, bps, fwd) {
+        path.classList.toggle('is-on', !!S.live && bps > 256000);
+        if (path.__usnAnim) {
+            try { path.__usnAnim.cancel(); } catch (e) { /* ignore */ }
+            path.__usnAnim = null;
+        }
+    }
+
+    function updateFlows(total, perNet, other) {
+        root.querySelectorAll('[data-usn-wire]').forEach(function (w) {
+            var key = w.getAttribute('data-usn-wire');
+            var r = key === 'other' ? other :
+                key.indexOf('dev:') === 0 ? treeRate(key.slice(4)) :
+                    key.indexOf('net:') === 0 ? (perNet[key.slice(4)] || { in: 0, out: 0 }) : total;
+            var p = w.querySelectorAll('.usn-link-flow');
+            if (p.length === 2) {
+                drivePath(p[0], r.in, true);
+                drivePath(p[1], r.out, false);
+            }
+            w.classList.toggle('is-busy', !!S.live && (r.in + r.out) > 8000 && !w.classList.contains('is-blocked'));
+        });
+    }
+
+    /* a polyline shifted sideways by off px (left of the direction of travel) */
+    function poly(pts, off) {
+        var out = [];
+        for (var i = 0; i < pts.length; i++) {
+            var a = pts[Math.max(0, i - 1)], b = pts[Math.min(pts.length - 1, i + 1)];
+            var dx = b[0] - a[0], dy = b[1] - a[1];
+            var len = Math.sqrt(dx * dx + dy * dy) || 1;
+            out.push((i ? 'L' : 'M') + (pts[i][0] - dy / len * off).toFixed(1) + ' ' + (pts[i][1] + dx / len * off).toFixed(1));
+        }
+        return out.join('');
+    }
+
+    function animClass(mac) {
+        var a = S.anim[mac];
+        if (!a) {
+            return '';
+        }
+        if (Date.now() - a.t > 1600) {
+            delete S.anim[mac];
+            return '';
+        }
+        return a.kind === 'cut' ? ' is-cutting' : ' is-joining';
+    }
+
+    function lockButton(d, blocked) {
+        if (!S.canBlock) {
+            return '';
+        }
+        var mine = d.mac === S.self;
+        var what = blocked ? t('allow', 'Allow') : t('block', 'Block');
+        var title = mine && !blocked ? t('selfDevice', 'This is the device you are using') : what + ' ' + label(d);
+        return '<button type="button" class="usn-lock" data-usn-block="' + esc(d.mac) + '" aria-pressed="' + blocked + '"' +
+            (mine && !blocked ? ' disabled' : '') + ' title="' + esc(title) + '" aria-label="' + esc(title) + '">' +
+            '<i class="fa ' + (blocked ? 'fa-lock' : 'fa-lock-open') + '" aria-hidden="true"></i></button>';
+    }
+
+    /* the row at the bottom of a device: Internet data in the last 24 hours and all time */
+    function useHtml(mac) {
+        if (!S.usage) {
+            return '';
+        }
+        var u = S.usage[mac] || { day: [0, 0], all: [0, 0] };
+        var cell = function (cls, name, v, tip) {
+            return '<span class="usn-use ' + cls + '" title="' + esc(tip) + '"><em>' + esc(name) + '</em>' +
+                '<span class="usn-use-dl">↓' + esc(fmtBytesShort(v[0])) + '</span><span class="usn-use-ul">↑' + esc(fmtBytesShort(v[1])) + '</span></span>';
+        };
+        var since = u.first || S.usageSince;
+        return cell('is-day', t('use24', '24 h'), u.day || [0, 0], t('use24Tip', 'Internet data, the last 24 hours') + ': ↓ ' + fmtBytesLong((u.day || [])[0]) + '  ↑ ' + fmtBytesLong((u.day || [])[1])) +
+            cell('is-all', t('useAll', 'All'), u.all || [0, 0], t('useAllTip', 'Internet data since') + ' ' +
+                (since ? new Date(since * 1000).toLocaleDateString() : '') + ': ↓ ' + fmtBytesLong((u.all || [])[0]) + '  ↑ ' + fmtBytesLong((u.all || [])[1]));
+    }
+
+    function sigText(w) {
+        return w.ssid + (w.signal ? ' · ' + w.signal + ' dBm, ' + AP.word(w.signal, t) : '');
+    }
+
+    function tile(d, up, pos, fold) {
+        var k = iconKey(d);
+        var blocked = !!S.blocked[d.mac];
+        var netName = '';
+        if (S.netOnCard) {
+            var ifc = S.interfaces.filter(function (i) { return i.id === d.ifid; })[0];
+            netName = ifc ? ifc.name : t('upstream', 'Other');
+        }
+        var meta = [netName, d.ips[0] || '', d.vendor || ''].filter(Boolean).map(esc).join(' · ');
+        var w = AP && wifiOf(d.mac);
+        if (w && w.now) {
+            meta = (w.signal ? AP.bars(w.signal, sigText(w)) : '') + [esc(AP.band(w.band)), meta].filter(Boolean).join(' · ');
+        }
+        var tw = sameName(d);
+        var twin = tw.length ? t('twinSame', 'Same name as') + ' ' + tw.map(label).join(', ') : '';
+        return '<div class="usn-tile' + (d.online ? '' : ' is-offline') + (blocked ? ' is-blocked' : '') +
+            (d.mac in S.pending ? ' is-pending' : '') + (S.selected === d.mac ? ' is-selected' : '') + animClass(d.mac) +
+            '" data-mac="' + esc(d.mac) + '" data-usn-up="' + esc(up || '') + '"' + (pos ? ' style="' + pos + '"' : '') +
+            ' role="button" tabindex="0" aria-haspopup="dialog"' +
+            ' title="' + esc(label(d)) + '">' +
+            '<span class="usn-tile-icon"><i class="fa ' + ICONS[k] + '" aria-hidden="true"></i></span>' +
+            '<span class="usn-tile-text"><span class="usn-tile-name"><span class="usn-tile-label">' + esc(label(d)) + '</span>' +
+            '<span class="usn-live-ind' + (d.online ? ' is-on' : '') + '" role="img" aria-label="' +
+            esc(d.online ? t('online', 'Online') : t('offline', 'Offline')) + '">' +
+            (d.online && !blocked ? '<span class="usn-ripple" aria-hidden="true"></span>' : '') +
+            '<span class="usn-dot' + (d.online && !blocked ? ' is-on' : '') + '"></span></span>' +
+            (blocked ? '<span class="usn-blocked-tag"><i class="fa fa-lock" aria-hidden="true"></i>' + esc(t('blocked', 'Blocked')) + '</span>' : '') +
+            (twin ? '<i class="fa fa-clone usn-twin-mark" role="img" aria-label="' + esc(twin) + '" title="' + esc(twin) + '"></i>' : '') +
+            '</span>' +
+            '<span class="usn-tile-meta">' + (blocked ? esc(d.ips[0] || d.mac) : (meta || esc(d.mac))) + '</span></span>' +
+            '<span class="usn-tile-rate"></span>' + lockButton(d, blocked) + (fold || '') +
+            (S.usage ? '<span class="usn-tile-use">' + useHtml(d.mac) + '</span>' : '') +
+            '</div>';
+    }
+
+    /* ---------------------------------------------------------- the map
+     * One chain, read left to right: Internet (your WAN, its public address) -> the firewall
+     * (your networks' gateway) -> its devices; a device connected through another one (an
+     * access point, a switch: "Connected via", set in its panel) hangs off that one. Every
+     * device has its own wire. With devices on more than one network they come in groups,
+     * each under a small heading. Drawn on a plain canvas that pans (drag) and zooms (wheel,
+     * pinch, buttons), so a big network still has room; phones get a vertical tree instead.
+     */
+    /* Vertical, top-down tree (UniFi-style): tiers cascade DOWNWARD by depth, siblings
+       spread sideways. ROW = the vertical gap between tiers; COL = the horizontal pitch
+       between sibling columns. */
+    var NODE_W = 236, NODE_H = 66, COL = 264, ROW = 150, HEAD = 0.62, PAD = 28;
+    /* the two drawn devices: a label on top, the drawing under it */
+    var HW_HEAD = 54, GW_W = 196, GW_H = HW_HEAD + 80, FW_W = 240, FW_H = HW_HEAD + 90;
+    var LANE_GAP = 9;          /* px between the cables running under the firewall */
+    var BUS_DROP = 34;         /* how far a parent's wire drops before the horizontal bus */
+    var ZOOM_MIN = 0.3, ZOOM_MAX = 2;
+
+    function parentOf(mac) {
+        return handParent(mac) || autoParent(mac);
+    }
+
+    /* what its wire starts at on the map: Wi-Fi on a VLAN connects through an access point of another
+       network, but stays in its own network's group */
+    function drawnUnder(mac) {
+        var p = parentOf(mac);
+        var a = S.devices[mac], b = p && S.devices[p];
+        return p && !(a && b && a.ifid !== b.ifid) ? p : '';
+    }
+
+    /* the devices under mac, all the way down (from the saved links, whatever is shown) */
+    function descendants(mac) {
+        var out = {};
+        var linked = Object.keys(S.labels).concat(Object.keys(S.wifi).filter(function (m) { return !S.labels[m]; }),
+            Object.keys(S.apOf).filter(function (m) { return !S.labels[m] && !S.wifi[m]; }),
+            Object.keys(S.cable || {}).filter(function (m) { return !S.labels[m] && !S.wifi[m] && !S.apOf[m]; }));
+        var walk = function (m) {
+            linked.forEach(function (c) {
+                if (parentOf(c) === m && !out[c] && c !== mac) {
+                    out[c] = true;
+                    walk(c);
+                }
+            });
+        };
+        walk(mac);
+        return out;
+    }
+
+    function ancestors(mac) {
+        var out = {};
+        var m = parentOf(mac);
+        while (m && !out[m] && m !== mac) {
+            out[m] = true;
+            m = parentOf(m);
+        }
+        return out;
+    }
+
+    /* cable | wifi | net ("through the network": the firewall cannot see how) */
+    function autoLink(up) {
+        var k = up && S.devices[up] ? iconKey(S.devices[up]) : '';
+        return k === 'ap' ? 'wifi' : k === 'switch' ? 'cable' : 'net';
+    }
+
+    function linkType(mac, up) {
+        var l = mac ? S.labels[mac] : null;
+        if (l && (l.link === 'cable' || l.link === 'wifi')) {
+            return l.link;
+        }
+        /* on Wi-Fi, also when its access point is drawn in another network's group (an SSID on a VLAN) */
+        if (mac && autoParent(mac) && (!up || autoParent(mac) === up)) {
+            return 'wifi';
+        }
+        if (!up && mac && isOwnCable(mac)) {
+            return 'cable';
+        }
+        return autoLink(up);
+    }
+
+    var LINK_NAMES = { cable: 'Cable', wifi: 'Wi-Fi', net: 'Through the network' };
+
+    /* ------------------------------------------------ the firewall's ports */
+    function portByName(name) {
+        return S.ports.filter(function (p) { return p.name === name; })[0] || null;
+    }
+
+    /* the port a device's cable is in, and how we know: set (by you), learned (the bridge
+       saw it there) or network (its network runs over only that port); null: not known */
+    function portOf(mac) {
+        var d = S.devices[mac];
+        if (!d || !S.ports.length) {
+            return null;
+        }
+        var l = S.labels[mac];
+        if (l && l.port && portByName(l.port)) {
+            return { p: portByName(l.port), how: 'set' };
+        }
+        return detectedPort(d);
+    }
+
+    function detectedPort(d) {
+        if (S.portMacs[d.mac] && portByName(S.portMacs[d.mac])) {
+            return { p: portByName(S.portMacs[d.mac]), how: 'learned' };
+        }
+        var ifc = S.interfaces.filter(function (i) { return i.id === d.ifid; })[0];
+        if (ifc && ifc.device) {
+            var hit = S.ports.filter(function (p) { return p.carries.indexOf(ifc.device) !== -1; });
+            if (hit.length === 1) {               // a bridge over several ports: can't tell which
+                return { p: hit[0], how: 'network' };
+            }
+        }
+        return null;
+    }
+
+    /* one socket, one cable: a device is drawn as a cable when you said which port it is in,
+       or when it is the only one found on its port. Several on one port (a switch, the access
+       point's Wi-Fi clients) stay "through the network" until you tell. */
+    function isOwnCable(mac) {
+        var po = portOf(mac);
+        if (!po) {
+            return false;
+        }
+        if (po.how === 'set') {
+            return true;
+        }
+        var n = 0;
+        Object.keys(S.devices).forEach(function (m) {
+            if (!(parentOf(m) && S.devices[parentOf(m)])) {
+                var x = portOf(m);
+                if (x && x.p === po.p) {
+                    n += 1;
+                }
+            }
+        });
+        return n === 1;
+    }
+
+    /* the port your Internet comes in on */
+    function wanPort() {
+        var devs = S.interfaces.filter(function (i) { return i.uplink && i.device; }).map(function (i) { return i.device; });
+        return S.ports.filter(function (p) {
+            return p.carries.some(function (c) { return devs.indexOf(c) !== -1; });
+        })[0] || null;
+    }
+
+    function portIndex(p) {
+        return S.ports.indexOf(p);
+    }
+
+    function portTitle(p) {
+        var on = p.up ? t('portUp', 'connected') : t('portDown', 'no cable');
+        return p.label + ' · ' + p.name + ' · ' + on + (p.speed ? ' · ' + speedText(p.speed) : '');
+    }
+
+    function speedText(sp) {
+        var m = /^(\d+)(G)?base/i.exec(sp);
+        if (!m) {
+            return sp;
+        }
+        var mb = +m[1] * (m[2] ? 1000 : 1);
+        return mb >= 1000 ? (mb / 1000) + ' Gb/s' : mb + ' Mb/s';
+    }
+
+    function sortDevices(list) {
+        return list.sort(function (a, b) {
+            if (a.online !== b.online) {
+                return a.online ? -1 : 1;
+            }
+            return ipSortKey(a.ips[0]) - ipSortKey(b.ips[0]) || label(a).localeCompare(label(b));
+        });
+    }
+
+    /* the devices of one network (in order) -> their tree; S.kids gets who hangs off whom */
+    function deviceNodes(list) {
+        var shown = {};
+        list.forEach(function (d) { shown[d.mac] = true; });
+        var up = {};
+        list.forEach(function (d) {
+            var p = parentOf(d.mac);
+            up[d.mac] = p && shown[p] ? p : '';     // its parent is hidden (search, filter): from the network
+        });
+        list.forEach(function (d) {                   // a loop of links: cut it here
+            var seen = {};
+            var m = d.mac;
+            while (up[m]) {
+                if (seen[m]) {
+                    up[d.mac] = '';
+                    break;
+                }
+                seen[m] = true;
+                m = up[m];
+            }
+        });
+        list.forEach(function (d) {
+            if (up[d.mac]) {
+                (S.kids[up[d.mac]] = S.kids[up[d.mac]] || []).push(d.mac);
+            }
+        });
+        var node = function (d) {
+            return {
+                id: 'dev:' + d.mac, kind: 'dev', d: d, up: up[d.mac], link: linkType(d.mac, up[d.mac]),
+                kids: (S.kids[d.mac] || []).map(function (m) { return node(S.devices[m]); })
+            };
+        };
+        return list.filter(function (d) { return !up[d.mac]; }).map(node);
+    }
+
+    /* a device's wire carries its own traffic and everything connected through it */
+    function treeRate(mac, seen) {
+        seen = seen || {};
+        if (seen[mac] || !S.devices[mac]) {
+            return { in: 0, out: 0 };
+        }
+        seen[mac] = true;
+        var r = deviceRate(S.devices[mac]);
+        (S.kids[mac] || []).forEach(function (k) {
+            var x = treeRate(k, seen);
+            r.in += x.in;
+            r.out += x.out;
+        });
+        return r;
+    }
+
+    /* phones (and small touch screens): the vertical tree */
+    function isMobile() {
+        try {
+            return window.matchMedia('(max-width: 767px)').matches ||
+                window.matchMedia('(pointer: coarse) and (max-width: 1024px)').matches;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function buildTree() {
+        S.kids = {};
+        var macs = Object.keys(S.devices).filter(function (m) { return matches(S.devices[m]); });
+        var lanSet = {};
+        S.interfaces.forEach(function (i) {
+            if (!i.uplink) {
+                lanSet[i.id] = true;
+            }
+        });
+        /* only networks with devices to show: an empty bridge port draws nothing */
+        var groups = S.interfaces.filter(function (i) {
+            return !i.uplink && (S.filter === 'all' || S.filter === 'blocked' || i.id === S.filter);
+        }).map(function (n) {
+            var all = Object.keys(S.devices).filter(function (m) { return S.devices[m].ifid === n.id; });
+            var list = sortDevices(macs.filter(function (m) { return S.devices[m].ifid === n.id; }).map(function (m) { return S.devices[m]; }));
+            return { id: 'net:' + n.id, net: n, online: all.filter(function (m) { return S.devices[m].online; }).length,
+                total: all.length, kids: deviceNodes(list) };
+        }).filter(function (g) { return g.kids.length; });
+        /* devices on an uplink (e.g. the ISP router) or on no known network */
+        var unassigned = macs.filter(function (m) { return !lanSet[S.devices[m].ifid]; });
+        if (unassigned.length && (S.filter === 'all' || S.filter === 'blocked')) {
+            groups.push({ id: 'other', net: null, online: unassigned.length, total: unassigned.length,
+                kids: deviceNodes(sortDevices(unassigned.map(function (m) { return S.devices[m]; }))) });
+        }
+        /* one list instead of groups: every device on its own, its network on its card */
+        S.netOnCard = !S.group && groups.length > 1;
+        if (!S.group && groups.length > 1) {
+            var flat = [];
+            groups.forEach(function (g) {
+                g.kids.forEach(function (k) { flat.push(k); });
+            });
+            flat.sort(function (a, b) {
+                if (a.d.online !== b.d.online) {
+                    return a.d.online ? -1 : 1;
+                }
+                return ipSortKey(a.d.ips[0]) - ipSortKey(b.d.ips[0]) || label(a.d).localeCompare(label(b.d));
+            });
+            var online = 0, total = 0;
+            groups.forEach(function (g) {
+                online += g.online;
+                total += g.total;
+            });
+            groups = [{ id: 'all', net: null, online: online, total: total, kids: flat, nets: groups }];
+        }
+        /* cables never cross: devices in the order of their sockets (ETH0 sits rightmost, so
+           its cables take the top lanes), the rest after them in their own order */
+        groups.forEach(function (g) {
+            g.kids = g.kids.map(function (k, i) {
+                var po = portOf(k.d.mac);
+                return { k: k, i: i, p: po ? portIndex(po.p) : 9999 };
+            }).sort(function (a, b) { return a.p - b.p || a.i - b.i; }).map(function (x) { return x.k; });
+        });
+        var fw = { id: 'fw', kind: 'fw', link: 'cable', groups: groups, kids: [] };
+        groups.forEach(function (g) { fw.kids = fw.kids.concat(g.kids); });
+        return { id: 'internet', kind: 'internet', kids: [fw] };
+    }
+
+    function countAll(n) {
+        return n.kids.reduce(function (s, k) { return s + 1 + countAll(k); }, 0);
+    }
+
+    /* columns by depth; leaves one under the other; a parent in the middle of its children */
+    /* columns by depth; leaves one under the other; a parent in the middle of its children;
+       a heading above each group when there is more than one */
+    function nodeSize(n) {
+        return n.kind === 'internet' ? [GW_W, GW_H] : n.kind === 'fw' ? [FW_W, FW_H] : [NODE_W, NODE_H];
+    }
+
+    /* how many cable lanes leave the firewall's bottom edge: counts the cabled devices (one lane
+       each), so the first device tier can reserve room below the box before the full layout runs.
+       Independent of S.layout to avoid a chicken-and-egg with rowY on the first render. */
+    var laneDepth = 0;
+    function countLanes() {
+        if (!S.ports.length) {
+            return 0;
+        }
+        var n = 0;
+        Object.keys(S.devices).forEach(function (m) {
+            var d = S.devices[m];
+            if (d && matches(d) && !drawnUnder(m) && portOf(m)) {
+                n += 1;
+            }
+        });
+        return n;
+    }
+
+    /* tiers by depth, cascading DOWNWARD: Internet, the firewall (taller, with room for its
+       cables to leave the bottom edge), then the device tiers. A network heading needs a band
+       above the first device tier, and the firewall's cable lanes need room below the box. */
+    function rowY(depth) {
+        var dev = PAD + GW_H + 56 + FW_H + 70 + Math.max(0, laneDepth - 1) * LANE_GAP;
+        return depth === 0 ? PAD : depth === 1 ? PAD + GW_H + 56 : dev + (depth - 2) * ROW;
+    }
+
+    /* half the drawn width of a node, for centring a parent over its children */
+    function halfW(n) {
+        return nodeSize(n)[0] / 2;
+    }
+
+    /*
+     * Tidy vertical tree: every leaf gets the next horizontal slot (COL apart); a parent is
+     * centred over the span of its children. Tiers are fixed by depth (rowY). Siblings never
+     * overlap because each leaf advances the slot cursor. A group heading reserves a slot gap
+     * before its first member so headings for several networks don't collide.
+     */
+    function layoutTree(top) {
+        laneDepth = countLanes();          // reserve room below the firewall for its cable lanes
+        var slot = 0;
+        var nodes = [];
+        var links = [];
+        var heads = [];
+        var place = function (n, depth, parent) {
+            n.parent = parent;
+            n.depth = depth;
+            var sz = nodeSize(n);
+            n.w = sz[0];
+            n.h = sz[1];
+            n.y = rowY(depth);
+            nodes.push(n);
+            if (parent) {
+                links.push([parent, n]);
+            }
+            var open = n.kids.length && !(n.kind === 'dev' && S.collapsed[n.id]);
+            if (open && n.groups && n.groups.length > 1) {
+                n.groups.forEach(function (g, i) {
+                    if (i) {
+                        slot += 0.5;               // a visible gap between network columns
+                    }
+                    var first = slot;
+                    g.kids.forEach(function (k) { place(k, depth + 1, n); });
+                    var last = slot - 1;
+                    heads.push({ g: g, x: PAD + first * COL, y: rowY(depth + 1) - 42,
+                        x2: PAD + last * COL + NODE_W, k0: g.kids[0] });
+                });
+            } else if (open) {
+                n.kids.forEach(function (k) { place(k, depth + 1, n); });
+            }
+            if (open) {
+                var a = n.kids[0], b = n.kids[n.kids.length - 1];
+                n.x = (a.x + a.w / 2 + b.x + b.w / 2) / 2 - n.w / 2;    // centred over its children
+            } else {
+                n.x = PAD + slot * COL + (NODE_W - n.w) / 2;           // leaf: next column, centred in it
+                slot += 1;
+            }
+            n.x = Math.max(PAD, n.x);
+        };
+        place(top, 0, null);
+        arrangeNodes(nodes, heads);
+        var w = 0, h = 0;
+        nodes.forEach(function (n) {
+            w = Math.max(w, n.x + n.w);
+            h = Math.max(h, n.y + n.h + (n.kind === 'dev' ? 26 : 0));
+        });
+        heads.forEach(function (hd) {
+            w = Math.max(w, hd.x2);
+        });
+        var L = { nodes: nodes, links: links, heads: heads, w: w + PAD, h: h + PAD };
+        L.lanes = cableLanes(L);
+        return L;
+    }
+
+    /* ------------------------------------------------ Arrange: devices moved by hand
+     * After the automatic layout (which never sees them), top-down: a moved device sits at its
+     * offset from what it connects through; any other device moves along with that parent, so
+     * moving a switch carries its devices. A device is kept to the right of its parent (its
+     * cable runs that way), and one that was not moved never lands on one that was.
+     */
+    var GRID = 10;            /* the snap of a move, in map pixels */
+    var PIN_GAP = 40;         /* the least room between a device and what it connects through */
+
+    function pinOf(n) {
+        if (n.kind !== 'dev') {
+            return null;
+        }
+        if (S.drag && S.drag.mac === n.d.mac) {
+            return S.drag.pin;
+        }
+        /* pinned under its switch/AP: not while that one is hidden (search, a filter, Show offline)
+           and it is drawn straight from the network instead */
+        if (!n.up && drawnUnder(n.d.mac)) {
+            return null;
+        }
+        return S.pins[n.d.mac] || null;
+    }
+
+    /* the top edge a device may go to: below what it connects through; for the firewall,
+       below the cable lanes that leave its bottom edge (the automatic tier) */
+    function minY(p) {
+        return p.kind === 'fw' ? rowY(2) : p.y + p.h + PIN_GAP;
+    }
+
+    function arrangeNodes(nodes, heads) {
+        nodes.forEach(function (n) {
+            n.ax = n.x;
+            n.ay = n.y;
+        });
+        var anyPin = Object.keys(S.pins).length || S.drag;
+        if (!anyPin) {
+            return;
+        }
+        /* 1: where everything goes (preorder: a parent is final before its devices) */
+        nodes.forEach(function (n) {
+            var p = n.parent;
+            if (!p || n.kind !== 'dev') {
+                return;
+            }
+            var pin = pinOf(n);
+            n.pinned = !!pin;
+            n.moved = n.pinned || !!p.moved;           // moved by hand, itself or with its parent
+            if (pin) {
+                n.x = p.x + pin[0];
+                n.y = p.y + pin[1];
+            } else {
+                n.x = n.ax + (p.x - p.ax);
+                n.y = n.ay + (p.y - p.ay);
+            }
+            n.y = Math.max(n.y, minY(p));
+            n.x = Math.max(PAD, n.x);
+        });
+        /* 2: a device that was not moved never sits on one that was: it slides sideways to the
+           nearest free column (right or left), and its devices go with it */
+        var placed = nodes.filter(function (n) { return n.kind === 'dev' && n.moved; });
+        var done = [];                         // devices not moved, already in their final place
+        var clash = function (n, o) {
+            return o !== n && n.x < o.x + o.w + 8 && n.x + n.w + 8 > o.x && n.y < o.y + o.h + 8 && n.y + n.h + 8 > o.y;
+        };
+        var hits = function (n) {
+            return placed.some(function (o) { return clash(n, o); }) || done.some(function (o) { return clash(n, o); });
+        };
+        nodes.forEach(function (n) {
+            if (n.kind !== 'dev') {
+                return;
+            }
+            var side = n.parent && n.parent.side ? n.parent.side : 0;
+            n.x += side;
+            if (!n.moved && hits(n)) {
+                var x0 = n.x;
+                for (var i = 1; i < 400; i++) {
+                    var dx = (i % 2 ? (i + 1) / 2 : -i / 2) * COL;   // +1, -1, +2, -2 … columns
+                    if (x0 + dx < PAD) {
+                        continue;
+                    }
+                    n.x = x0 + dx;
+                    if (!hits(n)) {
+                        break;
+                    }
+                }
+                side += n.x - x0;
+            }
+            if (!n.moved) {
+                done.push(n);
+            }
+            n.side = side;
+        });
+        /* a network's heading band spans its devices not moved by hand (else all of them) */
+        heads.forEach(function (hd) {
+            var ids = {};
+            (hd.g.kids || []).forEach(function (k) { ids[k.id] = true; });
+            var mine = nodes.filter(function (n) {
+                for (var m = n; m; m = m.parent) {
+                    if (ids[m.id]) {
+                        return true;
+                    }
+                }
+                return false;
+            });
+            var still = mine.filter(function (n) { return !n.moved && n.depth === (hd.k0 ? hd.k0.depth : n.depth); });
+            var use = still.length ? still : mine;
+            if (use.length) {
+                hd.x = Math.min.apply(null, use.map(function (n) { return n.x; }));
+                hd.x2 = Math.max.apply(null, use.map(function (n) { return n.x + n.w; }));
+            }
+        });
+    }
+
+    /* every firewall cable gets its own horizontal lane just below the box, so two cords never
+       share a line. A cable leaves its socket (bottom edge), drops to its lane, runs across to
+       above the device, then drops to it. Lanes are stacked by socket (ETH0 rightmost) so cables
+       keep a tidy, UniFi-like order. Several cords from one socket leave it side by side. */
+    function cableLanes(L) {
+        var fw = L.nodes.filter(function (n) { return n.kind === 'fw'; })[0];
+        var lanes = { cables: {} };
+        if (!fw || !S.ports.length) {
+            return lanes;
+        }
+        var base = fw.y + FW_H + 12;
+        var wan = wanPort();
+        var list = [];
+        L.links.forEach(function (lk) {
+            if (lk[0] === fw && lk[1].kind === 'dev') {
+                var po = portOf(lk[1].d.mac);
+                if (po) {
+                    list.push({ n: lk[1], p: po.p });
+                }
+            }
+        });
+        list.sort(function (x, y) { return portIndex(x.p) - portIndex(y.p) || x.n.x - y.n.x; });
+        var perPort = {};
+        list.forEach(function (c) {
+            (perPort[c.p.name] = perPort[c.p.name] || []).push(c);
+        });
+        var rank = 0;
+        list.forEach(function (c) {
+            var mates = perPort[c.p.name];
+            var j = mates.indexOf(c), m = mates.length;
+            var g = portGeom(portIndex(c.p));
+            var step = Math.min(3.4, (g.w - 8) / Math.max(1, m - 1));
+            lanes.cables[c.n.d.mac] = { y: base + rank * LANE_GAP, dx: ((m - 1) / 2 - j) * step,
+                p: c.p, color: AUTO_COLORS[rank % AUTO_COLORS.length] };
+            rank += 1;
+        });
+        lanes.depth = rank;
+        return lanes;
+    }
+
+    function headHtml(h, style) {
+        var g = h.g;
+        var name = g.net ? g.net.name : t('upstream', 'Other');
+        var sub = g.net ? (g.net.addr4 || g.net.addr6 || g.net.device || '') + (g.net.vlan ? ' · VLAN ' + g.net.vlan : '') : t('upstreamSub', 'outside your networks');
+        return '<div class="usn-group-head" data-usn-group="' + esc(g.id) + '"' + (style ? ' style="' + style + '"' : '') + '>' +
+            '<span class="usn-group-name"><b>' + esc(name) + '</b><span>' + esc(sub) + '</span></span>' +
+            '<span class="usn-n-count">' + g.online + '/' + g.total + '</span>' +
+            (g.net ? '<span class="usn-n-rate" data-usn-net-rate="' + esc(g.net.id) + '"></span>' : '') + '</div>';
+    }
+
+    function wanText() {
+        var wans = S.interfaces.filter(function (i) { return i.uplink; });
+        return wans.map(function (u) { return u.name + ' · ' + (u.addr4 || u.addr6 || u.status); }).join(' · ');
+    }
+
+    /* the firewall is the gateway of your networks: their addresses, not the WAN's */
+    function lanText(fw) {
+        var nets = [];
+        fw.groups.forEach(function (g) {
+            (g.nets || [g]).forEach(function (x) {
+                if (x.net) {
+                    nets.push(x.net);
+                }
+            });
+        });
+        if (!nets.length) {
+            nets = S.interfaces.filter(function (i) { return !i.uplink && (i.addr4 || i.addr6); });
+        }
+        if (nets.length === 1) {
+            return nets[0].addr4 || nets[0].addr6 || nets[0].name;
+        }
+        return nets.map(function (n) { return n.name + ' ' + (n.addr4 || n.addr6 || ''); }).join(' · ');
+    }
+
+    function nodeHtml(n, style) {
+        if (n.kind === 'dev') {
+            return tile(n.d, n.up, style, foldButton(n));
+        }
+        var name, sub, extra = '', rate = '', art;
+        if (n.kind === 'internet') {
+            var gw = S.gateways[0];
+            name = t('internet', 'Internet');
+            sub = esc(wanText() || (gw ? gw.name : t('noGateway', 'no gateway'))) +
+                (gw && gw.delay && gw.delay !== '~' ? ' · ' + esc(gw.delay) : '');
+            extra = gw ? '<span class="usn-dot usn-gw-' + gwState(gw) + (gwState(gw) === 'ok' ? ' is-on' : '') + '" title="' +
+                esc((gw.name || '') + ': ' + (gw.status_translated || gw.status || '')) + '"></span>' : '';
+            art = gatewaySvg();
+        } else {
+            var sys = S.system || {};
+            name = String(sys.name || '').trim() || 'OPNsense';
+            sub = esc(lanText(n));
+            rate = '<span class="usn-n-rate" data-usn-total-rate></span>';
+            art = boxSvg();
+        }
+        return '<div class="usn-n usn-hw usn-n-' + n.kind + '" data-usn-node="' + esc(n.id) + '"' + (style ? ' style="' + style + '"' : '') + '>' +
+            '<span class="usn-hw-head"><span class="usn-n-text"><b>' + esc(name) + extra + '</b><small>' + sub + '</small>' + rate + '</span></span>' +
+            art + '</div>';
+    }
+
+    /* ------------------------------------------------ the drawn devices
+     * Markup that never changes with the data (so its animations never restart);
+     * state goes on as classes in updateHardware().
+     */
+    function gatewaySvg() {
+        var vents = '';
+        for (var i = 0; i < 6; i++) {
+            vents += '<rect class="usn-gw-vent" x="' + (124 + i * 9) + '" y="44" width="4" height="18" rx="2"/>';
+        }
+        return '<svg class="usn-hw-art usn-gw-art" viewBox="0 0 196 80" aria-hidden="true" focusable="false">' +
+            '<g class="usn-gw-waves"><path d="M17 9a9 9 0 0 0 0 13"/><path d="M12 5a15 15 0 0 0 0 21"/>' +
+            '<path d="M179 9a9 9 0 0 1 0 13"/><path d="M184 5a15 15 0 0 1 0 21"/></g>' +
+            '<rect class="usn-gw-ant" x="20" y="3" width="6" height="36" rx="3" transform="rotate(-6 23 39)"/>' +
+            '<rect class="usn-gw-ant" x="170" y="3" width="6" height="36" rx="3" transform="rotate(6 173 39)"/>' +
+            '<rect class="usn-gw-body" x="6" y="32" width="184" height="42" rx="13"/>' +
+            '<rect class="usn-gw-lip" x="18" y="35" width="160" height="2" rx="1"/>' +
+            '<circle class="usn-gw-led is-pwr" cx="30" cy="51" r="3.5"/>' +
+            '<circle class="usn-gw-led is-net" cx="54" cy="51" r="3.5"/>' +
+            '<circle class="usn-gw-led is-lan" cx="78" cy="51" r="3.5"/>' +
+            '<text class="usn-hw-txt" x="30" y="66" text-anchor="middle">PWR</text>' +
+            '<text class="usn-hw-txt" x="54" y="66" text-anchor="middle">NET</text>' +
+            '<text class="usn-hw-txt" x="78" y="66" text-anchor="middle">LAN</text>' +
+            vents + '<rect class="usn-hw-sock" x="184" y="52" width="8" height="10" rx="1.5"/></svg>';
+    }
+
+    /* the sockets as printed on a mini PC: the highest number on the left, ETH0 on the right */
+    function portGeom(i) {
+        var n = S.ports.length || 1;
+        var pitch = Math.max(16, Math.min(40, 170 / n));
+        var w = pitch - 6;
+        var x = 12 + (n - 1 - i) * pitch;
+        return { x: x, w: w, cx: x + w / 2, cy: 54 };
+    }
+
+    function boxSvg() {
+        var fins = '';
+        for (var fx = 12; fx <= 224; fx += 8) {
+            if (fx < 104 || fx > 132) {
+                fins += '<rect class="usn-fw-fin" x="' + fx + '" y="6" width="4" height="22" rx="1"/>';
+            }
+        }
+        var wan = wanPort();
+        var ports = S.ports.map(function (p, i) {
+            var g = portGeom(i);
+            var x = g.x.toFixed(1), w = g.w.toFixed(1);
+            var sc = p === wan ? 'slate' : socketColor(p);
+            return '<g class="usn-port' + (p === wan ? ' is-wan' : '') + '"' + (sc ? ' style="--usn-sock:' + CABLE_COLORS[sc] + '"' : '') + ' data-usn-port="' + esc(p.name) + '" tabindex="0" role="button" aria-label="' +
+                esc(portTitle(p)) + '"><title>' + esc(portTitle(p) + (p === wan ? ' · WAN' : '')) + '</title>' +
+                '<text class="usn-hw-txt usn-port-label" x="' + g.cx.toFixed(1) + '" y="41" text-anchor="middle">' + esc(p.label) + '</text>' +
+                '<rect class="usn-port-hole" x="' + x + '" y="44" width="' + w + '" height="24" rx="2.5"/>' +
+                '<rect class="usn-port-jack" x="' + (g.x + 3).toFixed(1) + '" y="48" width="' + (g.w - 6).toFixed(1) + '" height="11" rx="1"/>' +
+                '<rect class="usn-port-cord" x="' + (g.cx - 2).toFixed(1) + '" y="64" width="4" height="26"/>' +
+                '<rect class="usn-port-plug" x="' + (g.x + 3).toFixed(1) + '" y="47" width="' + (g.w - 6).toFixed(1) + '" height="18" rx="2"/>' +
+                '<rect class="usn-port-link" x="' + (g.x + 2).toFixed(1) + '" y="63" width="5" height="3" rx="1"/>' +
+                '<rect class="usn-port-act" x="' + (g.x + g.w - 7).toFixed(1) + '" y="63" width="5" height="3" rx="1"/></g>';
+        }).join('');
+        return '<svg class="usn-hw-art usn-fw-art" viewBox="0 0 240 90" aria-hidden="false" focusable="false">' +
+            '<defs><clipPath id="usn-fw-fins"><rect x="8" y="4" width="224" height="26"/></clipPath></defs>' +
+            '<rect class="usn-fw-top" x="3" y="2" width="234" height="32" rx="8"/>' + fins +
+            '<rect class="usn-fw-ridge" x="106" y="2" width="28" height="30" rx="2"/>' +
+            '<g clip-path="url(#usn-fw-fins)"><rect class="usn-fw-heat" x="-60" y="4" width="46" height="26"/></g>' +
+            '<rect class="usn-fw-face" x="3" y="30" width="234" height="58" rx="8"/>' +
+            '<rect class="usn-fw-seam" x="10" y="33" width="220" height="1.5" rx=".75"/>' + ports +
+            '<circle class="usn-fw-led is-pwr" cx="196" cy="46" r="3"/>' +
+            '<circle class="usn-fw-led is-disk" cx="196" cy="58" r="3"/>' +
+            '<circle class="usn-fw-jack" cx="219" cy="52" r="8"/><circle class="usn-fw-jack-in" cx="219" cy="52" r="3"/>' +
+            '<text class="usn-hw-txt" x="219" y="74" text-anchor="middle">DC-12V</text></svg>';
+    }
+
+    /* a port's socket on the map (world coordinates) */
+    function socketAt(fw, p) {
+        var g = portGeom(portIndex(p));
+        return [fw.x + g.cx, fw.y + FW_H];        // where its cord leaves the box
+    }
+
+    /* lights: the gateway's from its status, each port's from what is plugged in and its traffic */
+    function updateHardware() {
+        var gw = root.querySelector('[data-usn-node="internet"]');
+        if (gw) {
+            var best = S.gateways.map(gwState).sort(function (a, b) {
+                return ['ok', 'warn', 'crit'].indexOf(a) - ['ok', 'warn', 'crit'].indexOf(b);
+            })[0] || 'crit';
+            ['ok', 'warn', 'crit'].forEach(function (k) { gw.classList.toggle('is-' + k, best === k); });
+        }
+        var fw = root.querySelector('[data-usn-node="fw"]');
+        var tot = { in: 0, out: 0 };
+        Object.keys(S.devices).forEach(function (m) {
+            var r = deviceRate(S.devices[m]);
+            tot.in += r.in;
+            tot.out += r.out;
+        });
+        setBusy(gw, tot);
+        setBusy(fw, tot);
+        if (!fw) {
+            return;
+        }
+        var per = {};
+        var plugged = {};
+        Object.keys(S.devices).forEach(function (m) {
+            if (S.devices[drawnUnder(m)]) {
+                return;
+            }
+            var po = portOf(m);
+            if (po) {
+                var r = treeRate(m);
+                var x = per[po.p.name] = per[po.p.name] || { in: 0, out: 0 };
+                x.in += r.in;
+                x.out += r.out;
+                plugged[po.p.name] = true;
+            }
+        });
+        var wan = wanPort();
+        if (wan) {
+            per[wan.name] = tot;
+            plugged[wan.name] = true;
+        }
+        fw.querySelectorAll('[data-usn-port]').forEach(function (g) {
+            var p = portByName(g.getAttribute('data-usn-port'));
+            if (!p) {
+                return;
+            }
+            g.classList.toggle('is-up', p.up);
+            g.classList.toggle('is-plugged', p.up || !!plugged[p.name]);
+            setBusy(g, per[p.name] || { in: 0, out: 0 });
+        });
+    }
+
+    /* traffic -> how fast a light blinks (three steps, so a busy light never restarts) */
+    function setBusy(el, r) {
+        if (!el) {
+            return;
+        }
+        var b = r.in + r.out;
+        var lvl = !S.live || b < 8000 ? 0 : b < 1e6 ? 1 : b < 5e7 ? 2 : 3;
+        for (var i = 1; i <= 3; i++) {
+            el.classList.toggle('is-busy-' + i, lvl === i);
+        }
+    }
+
+    /* ------------------------------------------------ cables and ports: click to change */
+    function popEl() {
+        return root.querySelector('[data-usn="pop"]');
+    }
+
+    function closePop(focusBack) {
+        var el = popEl();
+        if (!el || !S.pop) {
+            return;
+        }
+        var was = S.pop;
+        S.pop = null;
+        el.hidden = true;
+        el.innerHTML = '';
+        root.querySelectorAll('.usn-link.is-port-hl, [data-usn-port].is-hl').forEach(function (x) {
+            x.classList.remove('is-port-hl', 'is-hl');
+        });
+        markPop();
+        if (focusBack && was.kind === 'port') {
+            var g = root.querySelector('[data-usn-port="' + was.key.replace(/"/g, '') + '"]');
+            if (g && g.focus) {
+                g.focus({ preventScroll: true });
+            }
+        }
+    }
+
+    /* next to where it was opened, kept inside the map */
+    function placePop(el, e, anchor) {
+        var c = canvasEl().getBoundingClientRect();
+        var x, y;
+        if (e && e.clientX) {
+            x = e.clientX - c.left + 12;
+            y = e.clientY - c.top + 12;
+        } else if (anchor) {
+            var a = anchor.getBoundingClientRect();
+            x = a.right - c.left + 8;
+            y = a.top - c.top;
+        } else {
+            x = y = 16;
+        }
+        el.hidden = false;
+        var w = el.offsetWidth, h = el.offsetHeight;
+        el.style.left = Math.max(8, Math.min(x, c.width - w - 8)) + 'px';
+        el.style.top = Math.max(8, Math.min(y, c.height - h - 8)) + 'px';
+    }
+
+    function rootDevicesOn(p) {
+        return Object.keys(S.devices).filter(function (m) {
+            if (S.devices[drawnUnder(m)]) {
+                return false;
+            }
+            var po = portOf(m);
+            return po && po.p === p;
+        }).map(function (m) { return S.devices[m]; });
+    }
+
+    function ifNames(p) {
+        var names = [];
+        p.carries.forEach(function (dev) {
+            S.interfaces.forEach(function (i) {
+                if (i.device === dev && names.indexOf(i.name) === -1) {
+                    names.push(i.name);
+                }
+            });
+        });
+        return names;
+    }
+
+    /* a socket: what it is, what runs over it, what is plugged in (each opens its panel) */
+    function openPortCard(name, e) {
+        var p = portByName(name);
+        var el = popEl();
+        if (!p || !el) {
+            return;
+        }
+        S.pop = { kind: 'port', key: name };
+        var wan = wanPort() === p;
+        var devs = sortDevices(rootDevicesOn(p));
+        var nets = ifNames(p);
+        el.setAttribute('aria-label', p.label);
+        el.innerHTML = '<header class="usn-pop-head"><span class="usn-pop-sock' + (p.up ? ' is-up' : '') + '">' + esc(p.label) + '</span>' +
+            '<span><b>' + esc(wan ? t('portWan', 'Internet (WAN)') : (nets.join(' · ') || t('portFree', 'Not in use'))) + '</b><small>' +
+            esc(p.name + ' · ' + (p.up ? t('portUp', 'connected') : t('portDown', 'no cable')) + (p.speed ? ' · ' + speedText(p.speed) : '')) + '</small></span>' +
+            '<button type="button" class="usn-pop-x" data-usn-pop="close" aria-label="' + esc(t('close', 'Close')) + '"><i class="fa fa-xmark"></i></button></header>' +
+            (devs.length ? '<div class="usn-pop-list">' + devs.map(function (d) {
+                return '<button type="button" data-usn-goto="' + esc(d.mac) + '"><i class="fa ' + ICONS[iconKey(d)] + '" aria-hidden="true"></i>' +
+                    '<span>' + esc(label(d)) + '</span><small>' + esc(d.ips[0] || d.mac) + '</small></button>';
+            }).join('') + '</div>' : '<p class="usn-pop-empty">' + esc(wan ? t('portWanHint', 'Your gateway (modem) is plugged in here.') :
+                p.up ? t('portUnknown', 'Something is plugged in. Pick this port for a device in its panel, or click its cable.') :
+                    t('portEmpty', 'Nothing is plugged in here.')) + '</p>') +
+            '<p class="usn-pop-tip">' + esc(t('portTip', 'Moved a cable? Click it on the map to pick its new port.')) + '</p>';
+        root.querySelectorAll('.usn-link[data-usn-port-of="' + name.replace(/"/g, '') + '"]').forEach(function (w) { w.classList.add('is-port-hl'); });
+        var g = root.querySelector('[data-usn-port="' + name.replace(/"/g, '') + '"]');
+        if (g) {
+            g.classList.add('is-hl');
+        }
+        root.classList.add('usn-port-focus');
+        placePop(el, e, g);
+        var first = el.querySelector('button[data-usn-goto], .usn-pop-x');
+        if (first && !e) {
+            first.focus({ preventScroll: true });
+        }
+    }
+
+    /* a cable: its colour, the port it is in, disconnect / reconnect, the device */
+    function openCableMenu(mac, e) {
+        var d = S.devices[mac];
+        var el = popEl();
+        if (!d || !el) {
+            return;
+        }
+        S.pop = { kind: 'cable', key: mac };
+        el.setAttribute('aria-label', t('cable', 'Cable') + ': ' + label(d));
+        el.innerHTML = cableCard(d);
+        markPop();
+        placePop(el, e, null);
+        var first = el.querySelector('[data-usn-color][aria-pressed="true"]') || el.querySelector('button');
+        if (first) {
+            first.focus({ preventScroll: true });
+        }
+    }
+
+    function markPop() {
+        root.classList.toggle('usn-port-focus', !!S.pop);
+        if (!S.pop) {
+            return;
+        }
+        var sel = S.pop.kind === 'cable' ? '[data-usn-cable="' + S.pop.key.replace(/"/g, '') + '"]' :
+            '.usn-link[data-usn-port-of="' + S.pop.key.replace(/"/g, '') + '"]';
+        root.querySelectorAll(sel).forEach(function (w) { w.classList.add('is-port-hl'); });
+        if (S.pop.kind === 'port') {
+            var g = root.querySelector('[data-usn-port="' + S.pop.key.replace(/"/g, '') + '"]');
+            if (g) {
+                g.classList.add('is-hl');
+            }
+        }
+    }
+
+    function cableCard(d) {
+        var mac = d.mac;
+        var l = S.labels[mac];
+        var up = parentOf(mac);
+        var onFw = !(up && S.devices[up]);
+        var lane = S.layout && S.layout.lanes && S.layout.lanes.cables[mac];
+        var po = onFw ? portOf(mac) : null;
+        var own = l && l.color && CABLE_COLORS[l.color] ? l.color : '';
+        var auto = lane ? lane.color : '';
+        var lt = linkType(mac, onFw ? '' : up);
+        var blocked = !!S.blocked[mac];
+        var head = '<header class="usn-pop-head"><span class="usn-pop-dev" style="' + ((own || auto) ? '--usn-cable:' + CABLE_COLORS[own || auto] : '') + '">' +
+            '<i class="fa ' + ICONS[iconKey(d)] + '" aria-hidden="true"></i></span><span><b>' + esc(label(d)) + '</b><small>' +
+            esc([d.ips[0] || d.mac, t('link_' + lt, LINK_NAMES[lt]), po ? po.p.label : (onFw ? '' : t('via', 'via') + ' ' + label(S.devices[up]))].filter(Boolean).join(' · ')) +
+            '</small></span><button type="button" class="usn-pop-x" data-usn-pop="close" aria-label="' + esc(t('close', 'Close')) + '"><i class="fa fa-xmark"></i></button></header>';
+        var colors = '<div class="usn-pop-sec"><span class="usn-pop-lbl">' + esc(t('cableColor', 'Colour')) + '</span><div class="usn-swatches" role="radiogroup">' +
+            '<button type="button" class="usn-swatch is-auto" data-usn-color="" aria-pressed="' + !own + '" title="' + esc(t('colorAuto', 'Auto: a colour of its own')) + '"' +
+            (auto ? ' style="--usn-sw:' + CABLE_COLORS[auto] + '"' : '') + '><span>A</span></button>' +
+            Object.keys(CABLE_COLORS).map(function (k) {
+                return '<button type="button" class="usn-swatch" data-usn-color="' + k + '" aria-pressed="' + (own === k) + '" title="' + esc(t('color_' + k, CABLE_NAMES[k])) +
+                    '" aria-label="' + esc(t('color_' + k, CABLE_NAMES[k])) + '" style="--usn-sw:' + CABLE_COLORS[k] + '"></button>';
+            }).join('') + '</div></div>';
+        var ports = '';
+        if (onFw && S.ports.length) {
+            var set = l && l.port && portByName(l.port) ? l.port : '';
+            var det = detectedPort(d);
+            var wan = wanPort();
+            ports = '<div class="usn-pop-sec"><span class="usn-pop-lbl">' + esc(t('pluggedInto', 'Plugged into')) + '</span><div class="usn-chips" role="radiogroup">' +
+                '<button type="button" class="usn-chip-port is-auto" data-usn-setport="" aria-pressed="' + !set + '" title="' +
+                esc(det ? t('portDetected', 'detected') + ': ' + det.p.label : t('portNotDetected', 'not detected')) + '">' + esc(t('portAuto', 'Auto')) +
+                (det ? ' <small>' + esc(det.p.label) + '</small>' : '') + '</button>' +
+                S.ports.map(function (p) {
+                    return '<button type="button" class="usn-chip-port' + (p.up ? ' is-up' : '') + '" data-usn-setport="' + esc(p.name) + '" aria-pressed="' + (set === p.name) +
+                        '" title="' + esc(portTitle(p) + (p === wan ? ' · WAN' : '')) + '"><i></i>' + esc(p.label) + '</button>';
+                }).join('') + '</div></div>';
+        }
+        var acts = '<div class="usn-pop-acts">';
+        if (S.canBlock) {
+            var self = mac === S.self;
+            acts += blocked ?
+                '<button type="button" class="usn-pop-btn is-ok" data-usn-cut="0"><i class="fa fa-plug-circle-check" aria-hidden="true"></i>' + esc(t('reconnect', 'Reconnect')) + '</button>' :
+                '<button type="button" class="usn-pop-btn is-crit" data-usn-cut="1"' + (self ? ' disabled title="' + esc(t('selfDevice', 'This is the device you are using')) + '"' : ' title="' +
+                    esc(t('disconnectTip', 'Cuts it off: nothing gets through the firewall until you reconnect it')) + '"') +
+                '><i class="fa fa-scissors" aria-hidden="true"></i>' + esc(t('disconnect', 'Disconnect')) + '</button>';
+        }
+        acts += '<button type="button" class="usn-pop-btn" data-usn-goto="' + esc(mac) + '"><i class="fa fa-sliders" aria-hidden="true"></i>' + esc(t('details', 'Details')) + '</button></div>';
+        return head + colors + ports + acts;
+    }
+
+    function refreshPop() {
+        var el = popEl();
+        if (!el || !S.pop || S.pop.kind !== 'cable' || !S.devices[S.pop.key]) {
+            return;
+        }
+        var f = document.activeElement && el.contains(document.activeElement) ? document.activeElement : null;
+        var key = f ? ['data-usn-color', 'data-usn-setport', 'data-usn-cut'].filter(function (a) { return f.hasAttribute(a); })[0] : null;
+        var val = key ? f.getAttribute(key) : null;
+        el.innerHTML = cableCard(S.devices[S.pop.key]);
+        var again = key === 'data-usn-cut' ? el.querySelector('[data-usn-cut]') : key ? el.querySelector('[' + key + '="' + String(val).replace(/"/g, '') + '"]') : null;
+        if (again) {
+            again.focus({ preventScroll: true });
+        }
+    }
+
+    function popClick(e) {
+        var b = e.target.closest('button');
+        if (!b || b.disabled) {
+            return;
+        }
+        if (b.getAttribute('data-usn-pop') === 'close') {
+            closePop(true);
+        } else if (b.hasAttribute('data-usn-goto')) {
+            var m = b.getAttribute('data-usn-goto');
+            closePop();
+            openDevice(m);
+        } else if (S.pop && S.pop.kind === 'cable') {
+            var mac = S.pop.key;
+            if (b.hasAttribute('data-usn-setport')) {
+                saveCable(mac, { port: b.getAttribute('data-usn-setport') }, 'port');
+            } else if (b.hasAttribute('data-usn-color')) {
+                saveCable(mac, { color: b.getAttribute('data-usn-color') }, 'color');
+            } else if (b.hasAttribute('data-usn-cut')) {
+                toggleBlock(mac);
+                setTimeout(refreshPop, 30);
+            }
+        }
+    }
+
+    /* a cable's colour or port, saved in the configuration; the card stays open */
+    function saveCable(mac, patch, what) {
+        var d = S.devices[mac];
+        var l = S.labels[mac] || {};
+        var k = Object.keys(patch)[0];
+        if (!d || (l[k] || '') === patch[k]) {
+            return;
+        }
+        putLabel(mac, patch).then(function (res) {
+            if (res && (res.result === 'saved' || res.result === 'deleted')) {
+                renderAll();
+                refreshPop();
+                if (what === 'port') {
+                    var po = portOf(mac);
+                    toast(label(d) + ' · ' + (po ? po.p.label : t('portNotDetected', 'not detected')) +
+                        (patch.port ? '' : ' (' + t('portAuto', 'Auto').toLowerCase() + ')'), 'cable');
+                }
+                if (S.selected === mac) {
+                    renderPanel(true);
+                }
+            } else {
+                toast(t('saveError', 'Could not save the device label.'), 'error');
+            }
+        });
+    }
+
+    function foldButton(n) {
+        if (!n.kids.length) {
+            return '';
+        }
+        var shut = !!S.collapsed[n.id];
+        var count = countAll(n);
+        return '<button type="button" class="usn-fold' + (shut ? ' is-shut' : '') + '" data-usn-fold="' + esc(n.id) + '" aria-expanded="' + !shut + '" title="' +
+            esc((shut ? t('expand', 'Show') : t('collapse', 'Hide')) + ' ' + count + ' ' + t('connected', 'connected')) + '">' +
+            (shut ? '<span>' + count + '</span>' : '') + '</button>';
+    }
+
+    /* soften square corners (the elbow turns) */
+    function rounded(pts, r) {
+        var out = [pts[0]];
+        for (var i = 1; i < pts.length - 1; i++) {
+            var a = pts[i - 1], v = pts[i], b = pts[i + 1];
+            var d1 = Math.hypot(v[0] - a[0], v[1] - a[1]), d2 = Math.hypot(b[0] - v[0], b[1] - v[1]);
+            var turn = d1 && d2 ? Math.abs(((v[0] - a[0]) * (b[0] - v[0]) + (v[1] - a[1]) * (b[1] - v[1])) / (d1 * d2)) : 1;
+            if (turn > 0.7 || d1 < 2 || d2 < 2) {
+                out.push(v);
+                continue;
+            }
+            var k = Math.min(r, d1 / 2, d2 / 2);
+            var p0 = [v[0] - (v[0] - a[0]) / d1 * k, v[1] - (v[1] - a[1]) / d1 * k];
+            var p2 = [v[0] + (b[0] - v[0]) / d2 * k, v[1] + (b[1] - v[1]) / d2 * k];
+            for (var j = 0; j <= 4; j++) {
+                var u = j / 4, w = 1 - u;
+                out.push([w * w * p0[0] + 2 * w * u * v[0] + u * u * p2[0], w * w * p0[1] + 2 * w * u * v[1] + u * u * p2[1]]);
+            }
+        }
+        out.push(pts[pts.length - 1]);
+        return out;
+    }
+
+    /* an orthogonal elbow dropping from (x1, y1) down to (x2, y2): vertical to a mid bus row,
+       horizontal across, then vertical down into the child. Corners are softened later. When the
+       two ends share an x it is a straight vertical drop. midY: the bus row (defaults halfway). */
+    function elbow(x1, y1, x2, y2, midY) {
+        if (Math.abs(x2 - x1) < 0.5) {
+            return [[x1, y1], [x2, y2]];
+        }
+        var my = midY !== undefined ? midY : (y1 + y2) / 2;
+        my = Math.max(y1 + 8, Math.min(y2 - 8, my));
+        return [[x1, y1], [x1, my], [x2, my], [x2, y2]];
+    }
+
+    /* where a wire runs (top-down): Internet into the firewall; the firewall out of a socket,
+       along its lane, down to a device; a device down to what connects through it. */
+    function wirePoints(p, c) {
+        var L = S.layout || { lanes: { cables: {} } };
+        var lanes = L.lanes || { cables: {} };
+        var cx = c.x + c.w / 2;
+        if (p.kind === 'internet') {
+            /* Internet sits above the firewall: drop from its base into the firewall's top */
+            var x0 = p.x + p.w / 2, y0 = p.y + p.h;
+            return rounded(elbow(x0, y0, cx, c.y, (y0 + c.y) / 2), 8);
+        }
+        var cy = c.y;                      // drop into the top edge of the child tile
+        if (p.kind === 'fw') {
+            var lane = c.kind === 'dev' ? lanes.cables[c.d.mac] : null;
+            if (lane) {
+                var s1 = socketAt(p, lane.p);
+                var x1 = s1[0] + lane.dx;
+                return rounded([[x1, s1[1]], [x1, lane.y], [cx, lane.y], [cx, cy]], 6);
+            }
+            var fx = p.x + p.w / 2, fy = p.y + FW_H;
+            return rounded(elbow(fx, fy, cx, cy, fy + BUS_DROP), 7);
+        }
+        /* a device down to a child: drop from the parent's bottom to a short bus, then down */
+        var px = p.x + p.w / 2, py = p.y + p.h;
+        return rounded(elbow(px, py, cx, cy, py + BUS_DROP), 7);
+    }
+
+    /* the midpoint of a polyline, for the small dot UniFi draws on each link */
+    function midPoint(pts) {
+        var len = 0, i;
+        for (i = 1; i < pts.length; i++) {
+            len += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+        }
+        var half = len / 2, acc = 0;
+        for (i = 1; i < pts.length; i++) {
+            var d = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+            if (acc + d >= half) {
+                var u = d ? (half - acc) / d : 0;
+                return [pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * u, pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * u];
+            }
+            acc += d;
+        }
+        return pts[Math.floor(pts.length / 2)] || [0, 0];
+    }
+
+    /* yours, or one of its own (every cable from the firewall gets a different colour) */
+    function cableColor(mac) {
+        var l = S.labels[mac];
+        if (l && l.color && CABLE_COLORS[l.color]) {
+            return l.color;
+        }
+        var lane = S.layout && S.layout.lanes && S.layout.lanes.cables && S.layout.lanes.cables[mac];
+        return lane ? lane.color : '';
+    }
+
+    /* a socket takes its cable's colour when it holds one */
+    function socketColor(p) {
+        var lanes = S.layout && S.layout.lanes && S.layout.lanes.cables;
+        if (!lanes) {
+            return '';
+        }
+        var on = Object.keys(lanes).filter(function (m) { return lanes[m].p === p; });
+        return on.length === 1 ? cableColor(on[0]) : '';
+    }
+
+    /* a polyline cut at a fraction of its length: [before, after, the cut point] */
+    function cutAt(pts, frac, gap) {
+        var len = 0, seg = [];
+        for (var i = 1; i < pts.length; i++) {
+            var d = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+            seg.push(d);
+            len += d;
+        }
+        var at = len * frac, a = [pts[0]], b = [], acc = 0, cut = pts[0];
+        for (var j = 1; j < pts.length; j++) {
+            var from = acc, to = acc + seg[j - 1];
+            var pt = function (dist) {
+                var u = seg[j - 1] ? (dist - from) / seg[j - 1] : 0;
+                return [pts[j - 1][0] + (pts[j][0] - pts[j - 1][0]) * u, pts[j - 1][1] + (pts[j][1] - pts[j - 1][1]) * u];
+            };
+            if (to < at - gap) {
+                a.push(pts[j]);
+            } else if (from >= at + gap) {
+                b.push(pts[j]);
+            } else {
+                if (from < at - gap) {
+                    a.push(pt(at - gap));
+                }
+                if (from <= at && to >= at) {
+                    cut = pt(at);
+                }
+                if (to > at + gap) {
+                    b.push(pt(Math.max(from, at + gap)), pts[j]);
+                }
+            }
+            acc = to;
+        }
+        return [a, b, cut];
+    }
+
+    function wireHtml(link) {
+        var p = link[0], c = link[1];
+        var key = c.kind === 'dev' ? 'dev:' + c.d.mac : 'wan';
+        var mac = c.kind === 'dev' ? c.d.mac : '';
+        var lanes = (S.layout && S.layout.lanes) || { cables: {} };
+        var inPort = mac ? (lanes.cables[mac] ? lanes.cables[mac].p : null) : (lanes.wan ? lanes.wan.p : null);
+        var color = mac ? cableColor(mac) : (inPort ? 'slate' : '');
+        var blocked = mac && S.blocked[mac];
+        var anim = mac ? animClass(mac) : '';
+        var cls = ' is-' + (c.link || 'cable') + (blocked ? ' is-blocked is-cut' : '') +
+            (mac && !c.d.online ? ' is-off' : '') + (mac && S.selected === mac ? ' is-selected' : '') + (inPort ? ' is-port' : '') +
+            (color ? ' has-color' : '') + anim;
+        var pts = wirePoints(p, c);
+        var d = poly(pts, 0);
+        var body;
+        if (blocked || anim === ' is-joining') {
+            /* cut near the device: two ends with a gap, a spark where the blade went through */
+            var parts = cutAt(pts, 0.72, blocked ? 7 : 0.01);
+            var cx = parts[2][0].toFixed(1), cy = parts[2][1].toFixed(1);
+            body = (inPort ? '<path class="usn-link-case" d="' + d + '"/>' : '') +
+                (blocked ? '<path class="usn-link-base usn-cut-a" d="' + poly(parts[0], 0) + '"/><path class="usn-link-base usn-cut-b" d="' + poly(parts[1], 0) + '"/>' +
+                    '<circle class="usn-cut-end" cx="' + parts[0][parts[0].length - 1][0].toFixed(1) + '" cy="' + parts[0][parts[0].length - 1][1].toFixed(1) + '" r="2.4"/>' +
+                    '<circle class="usn-cut-end" cx="' + parts[1][0][0].toFixed(1) + '" cy="' + parts[1][0][1].toFixed(1) + '" r="2.4"/>' :
+                    '<path class="usn-link-track" d="' + d + '"/><path class="usn-link-base" d="' + d + '"/>' +
+                    '<path class="usn-link-join" pathLength="100" d="' + d + '"/>') +
+                '<path class="usn-link-flow usn-link-dl" d="' + poly(pts, LANE) + '"/><path class="usn-link-flow usn-link-ul" d="' + poly(pts, -LANE) + '"/>' +
+                '<g class="usn-cut-mark" transform="translate(' + cx + ' ' + cy + ')">' +
+                '<circle class="usn-cut-ring" r="9"/><g class="usn-cut-spark"><path d="M0 -12V-6M0 6V12M-12 0H-6M6 0H12M-8.5 -8.5L-4.5 -4.5M4.5 4.5L8.5 8.5M-8.5 8.5L-4.5 4.5M4.5 -4.5L8.5 -8.5"/></g>' +
+                (blocked ? '<g class="usn-cut-icon"><circle r="7.5"/><path d="M-3 -3L3 3M3 -3L-3 3"/></g>' : '') + '</g>';
+        } else {
+            var mp = midPoint(pts);
+            body = (inPort ? '<path class="usn-link-case" d="' + d + '"/>' : '') +
+                '<path class="usn-link-track" d="' + d + '"/><path class="usn-link-base" d="' + d + '"/>' +
+                '<path class="usn-link-flow usn-link-dl" d="' + poly(pts, LANE) + '"/>' +
+                '<path class="usn-link-flow usn-link-ul" d="' + poly(pts, -LANE) + '"/>' +
+                '<circle class="usn-link-dot" cx="' + mp[0].toFixed(1) + '" cy="' + mp[1].toFixed(1) + '" r="3.1"/>';
+        }
+        return '<g class="usn-link' + cls + '" data-usn-wire="' + esc(key) + '"' + (inPort ? ' data-usn-port-of="' + esc(inPort.name) + '"' : '') +
+            (mac ? ' data-usn-cable="' + esc(mac) + '"' : '') + (color ? ' style="--usn-cable:' + CABLE_COLORS[color] + '"' : '') + '>' + body +
+            (mac ? '<path class="usn-link-hit" d="' + d + '"><title>' + esc(label(c.d) + ' · ' + t('cableTip', 'click for its cable: colour, port, disconnect')) +
+                '</title></path>' : '') + '</g>';
+    }
+
+    /* phones: Internet, the firewall, then each device as a full-width card, indented under
+       what it connects through, with a line down the left */
+    /* phones: the box's sockets are too small to tap, so they get a row of buttons of their own */
+    function mobilePorts() {
+        if (!S.ports || !S.ports.length) {
+            return '';
+        }
+        var wan = wanPort();
+        return '<div class="usn-mports" role="group" aria-label="' + esc(t('ports', 'Ports')) + '">' + S.ports.map(function (p) {
+            var sc = p === wan ? 'slate' : socketColor(p);
+            return '<button type="button" class="usn-mport' + (p.up ? ' is-up' : '') + (p === wan ? ' is-wan' : '') + '" data-usn-port="' + esc(p.name) + '"' +
+                (sc ? ' style="--usn-sock:' + CABLE_COLORS[sc] + '"' : '') + ' title="' + esc(portTitle(p)) + '"><i aria-hidden="true"></i>' +
+                esc(p.label) + (p === wan ? ' <small>WAN</small>' : '') + '</button>';
+        }).join('') + '</div>';
+    }
+
+    function mobileHtml(top) {
+        var fw = top.kids[0];
+        var branch = function (n) {
+            var shut = S.collapsed[n.id];
+            return '<div class="usn-mb is-' + n.link + (n.d && S.blocked[n.d.mac] ? ' is-blocked' : '') + '">' + nodeHtml(n, '') +
+                (n.kids.length && !shut ? '<div class="usn-mkids">' + n.kids.map(branch).join('') + '</div>' : '') + '</div>';
+        };
+        var html = '<div class="usn-mlist">' + nodeHtml(top, '') + '<div class="usn-mkids usn-mroot"><div class="usn-mb is-cable">' + nodeHtml(fw, '') +
+            mobilePorts() + '<div class="usn-mkids">';
+        fw.groups.forEach(function (g) {
+            if (fw.groups.length > 1) {
+                html += headHtml({ g: g }, '');
+            }
+            html += g.kids.map(branch).join('');
+        });
+        return html + '</div></div></div></div>';
+    }
+
+    function renderMap() {
+        var map = root.querySelector('[data-usn="map"]');
+        var wires = root.querySelector('[data-usn="wires"]');
+        var world = root.querySelector('[data-usn="world"]');
+        var box = root.querySelector('[data-usn="topo"]');
+        if (!map || !wires || !world || !box) {
+            return;
+        }
+        if (S.failed) {
+            setHtml(map, '<div class="alert alert-warning">' + esc(t('error', 'Could not load network data.')) + '</div>');
+            wires.innerHTML = '';
+            world.style.width = world.style.height = '';
+            world.style.transform = '';
+            return;
+        }
+        var top = buildTree();
+        var mobile = isMobile();
+        S.mobile = mobile;
+        box.classList.toggle('is-mobile', mobile);
+        var none = !Object.keys(S.devices).some(function (m) { return matches(S.devices[m]); });
+        var empty = none ? '<div class="usn-empty">' + esc(S.query ? t('noMatch', 'No devices match your search.') : t('noDevices', 'No devices found.')) + '</div>' : '';
+        var focused = document.activeElement && map.contains(document.activeElement) ?
+            document.activeElement.getAttribute('data-mac') : null;
+        var changed;
+        if (mobile) {
+            S.layout = null;
+            wires.innerHTML = '';
+            wires.__usnSig = '';
+            world.style.width = world.style.height = '';
+            world.style.transform = '';
+            S.viewReady = false;            // back on a wide screen: look again
+            changed = setHtml(map, mobileHtml(top) + empty);
+        } else {
+            var L = layoutTree(top);
+            S.layout = L;
+            var html = L.nodes.map(function (n) { return nodeHtml(n, 'left:' + n.x + 'px;top:' + n.y + 'px'); }).join('') +
+                L.heads.map(function (h) { return headHtml(h, 'left:' + h.x + 'px;top:' + h.y + 'px;width:' + Math.max(NODE_W, h.x2 - h.x) + 'px'); }).join('');
+            world.style.width = L.w + 'px';
+            world.style.height = L.h + 'px';
+            wires.setAttribute('width', L.w);
+            wires.setAttribute('height', L.h);
+            wires.setAttribute('viewBox', '0 0 ' + L.w + ' ' + L.h);
+            var w = L.links.map(wireHtml).join('');
+            if (wires.__usnSig !== w) {
+                wires.__usnSig = w;
+                wires.innerHTML = w;
+            }
+            changed = setHtml(map, html + (empty ? '<div class="usn-n-msg" style="left:' + (PAD + 2 * COL) + 'px;top:' + PAD + 'px">' + empty + '</div>' : ''));
+            markPop();
+            sizeCanvas();
+            if (!S.viewReady && S.loaded) {
+                S.viewReady = true;
+                if (!S.view || !viewShowsSomething()) {
+                    firstView();
+                } else {
+                    applyView(false);
+                }
+            } else {
+                applyView(false);
+            }
+        }
+        if (mobile && S.arrange) {
+            S.arrange = false;              // phones keep their list; moves made so far stay unsaved until Done
+        }
+        arrangeUi();
+        if (changed && focused) {
+            var again = map.querySelector('[data-mac="' + focused.replace(/"/g, '') + '"]');
+            if (again) {
+                again.focus({ preventScroll: true });
+            }
+        }
+        if (!mobile) {
+            drawZones();
+            applyDim();
+        }
+        updateRates();
+    }
+
+    /* --------------------------------------------------- pan and zoom */
+    function canvasEl() {
+        return root.querySelector('[data-usn="topo"]');
+    }
+
+    /* the canvas fills the window down to just above the page's own bottom bar */
+    function sizeCanvas() {
+        var c = canvasEl();
+        if (!c) {
+            return;
+        }
+        if (S.mobile) {
+            c.style.height = '';
+            return;
+        }
+        var top = c.getBoundingClientRect().top + window.pageYOffset;
+        var foot = document.querySelector('.page-foot, footer');
+        var fh = foot && /fixed|sticky/.test(getComputedStyle(foot).position) ? foot.offsetHeight : 0;
+        var legend = root.querySelector('.usn-legend');
+        var lh = legend ? legend.offsetHeight + 8 : 0;
+        c.style.height = Math.max(460, Math.round(window.innerHeight - top - fh - lh - 16)) + 'px';
+    }
+
+    function applyView(animate) {
+        var c = canvasEl();
+        var world = root.querySelector('[data-usn="world"]');
+        if (!c || !world || !S.view || S.mobile) {
+            return;
+        }
+        var v = S.view;
+        world.classList.toggle('is-gliding', !!animate && !reduceMotion());
+        world.style.transform = 'translate(' + v.x.toFixed(1) + 'px,' + v.y.toFixed(1) + 'px) scale(' + v.k.toFixed(4) + ')';
+        /* the dot grid moves and scales with the map */
+        var g = 24 * v.k;
+        c.style.backgroundSize = g.toFixed(2) + 'px ' + g.toFixed(2) + 'px';
+        c.style.backgroundPosition = (v.x % g).toFixed(1) + 'px ' + (v.y % g).toFixed(1) + 'px';
+        clearTimeout(S.viewSave);
+        S.viewSave = setTimeout(function () {
+            try {
+                window.localStorage.setItem('vantage.netmap.view2', JSON.stringify(S.view));
+            } catch (e) { /* ignore */ }
+        }, 400);
+    }
+
+    function viewShowsSomething() {
+        var c = canvasEl();
+        var L = S.layout;
+        if (!c || !L || !S.view) {
+            return false;
+        }
+        var r = c.getBoundingClientRect();
+        var v = S.view;
+        return v.x + L.w * v.k > 40 && v.y + L.h * v.k > 40 && v.x < r.width - 40 && v.y < r.height - 40;
+    }
+
+    /* the whole map in view (never bigger than life) */
+    function fitView(animate) {
+        var c = canvasEl();
+        var L = S.layout;
+        if (!c || !L) {
+            return;
+        }
+        var r = c.getBoundingClientRect();
+        if (!r.width || !r.height) {
+            return;
+        }
+        var k = Math.max(ZOOM_MIN, Math.min(1, (r.width - 32) / L.w, (r.height - 32) / L.h));
+        S.view = { x: (r.width - L.w * k) / 2, y: Math.max(16, (r.height - L.h * k) / 2), k: k };
+        S.autoView = S.view;
+        applyView(animate);
+    }
+
+    function firstView() {
+        fitView(false);
+        var c = canvasEl();
+        var L = S.layout;
+        if (!S.view || S.view.k >= 0.6 || !c || !L) {
+            return;
+        }
+        /* a big network: readable, from the top (Internet), centred; drag down for the rest */
+        var r = c.getBoundingClientRect();
+        var k = 0.6;
+        S.view = { x: L.w * k <= r.width ? (r.width - L.w * k) / 2 : 12, y: 12, k: k };
+        S.autoView = S.view;
+        applyView(false);
+    }
+
+    function zoomAt(factor, cx, cy, animate) {
+        var v = S.view;
+        if (!v) {
+            return;
+        }
+        var k = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, v.k * factor));
+        S.view = { x: cx - (cx - v.x) * (k / v.k), y: cy - (cy - v.y) * (k / v.k), k: k };
+        applyView(animate);
+    }
+
+    function zoomCentre(factor) {
+        var r = canvasEl().getBoundingClientRect();
+        zoomAt(factor, r.width / 2, r.height / 2, true);
+    }
+
+    /* Arrange on: dragging a device moves it. Off: the moves are saved, in one go */
+    function arrangeUi() {
+        var b = root.querySelector('[data-usn="arrange"]');
+        var r = root.querySelector('[data-usn="arrange-reset"]');
+        var c = canvasEl();
+        if (!b || !r || !c) {
+            return;
+        }
+        b.hidden = !!S.mobile;
+        b.classList.toggle('is-on', S.arrange);
+        b.classList.toggle('btn-primary', S.arrange);
+        b.setAttribute('aria-pressed', S.arrange ? 'true' : 'false');
+        b.querySelector('span').textContent = S.arrange ? t('arrangeDone', 'Done') : t('arrange', 'Arrange');
+        r.hidden = !S.arrange || S.mobile;
+        r.disabled = !Object.keys(S.pins).length;
+        var u = root.querySelector('[data-usn="arrange-undo"]');
+        if (u) {
+            u.hidden = !S.arrange || S.mobile;
+            u.disabled = !(S.undo && S.undo.length);
+        }
+        c.classList.toggle('is-arranging', S.arrange && !S.mobile);
+    }
+
+    function setArrange(on) {
+        if (on === S.arrange) {
+            return;
+        }
+        if (on) {
+            S.arrange = true;
+            S.undo = [];
+            S.keyRun = null;
+            arrangeUi();
+            toast(t('arrangeOn', 'Drag devices to move them (a switch or access point brings its devices). Arrow keys move the one in focus. Done saves.'), 'info');
+            return;
+        }
+        if (!S.pinsDirty) {
+            S.arrange = false;
+            arrangeUi();
+            return;
+        }
+        saveLayout().then(function (ok) {
+            if (ok) {
+                S.arrange = false;
+                arrangeUi();
+                toast(t('layoutSaved', 'Layout saved.'), 'info');
+            }
+        });
+    }
+
+    function saveLayout() {
+        var sent = JSON.parse(JSON.stringify(S.pins));
+        return postJson('/api/vantage/networkmap/saveLayout', { layout: sent }).then(function (res) {
+            if (!res || res.result !== 'saved') {
+                toast((res && (res.error || res.errorMessage)) || t('saveError', 'Could not save. Try again.'), 'error');
+                return false;
+            }
+            if (JSON.stringify(sent) === JSON.stringify(S.pins)) {
+                S.pinsDirty = false;
+            }
+            return true;
+        });
+    }
+
+    function nodeOf(mac) {
+        var L = S.layout;
+        return L ? L.nodes.filter(function (n) { return n.kind === 'dev' && n.d.mac === mac; })[0] : null;
+    }
+
+    /* move one device by hand: its new top-left, snapped, kept clear of its parent */
+    function pinAt(n, x, y) {
+        var p = n.parent;
+        x = Math.round(x / GRID) * GRID;
+        y = Math.round(y / GRID) * GRID;
+        y = Math.max(y, minY(p));
+        x = Math.max(PAD, x);
+        return [Math.round(x - p.x), Math.round(y - p.y)];
+    }
+
+    /* during a drag: nodes and their wires move in place (no re-render, so no animation restarts) */
+    var dragRaf = 0;
+    function dragFrame() {
+        dragRaf = 0;
+        var map = root.querySelector('[data-usn="map"]');
+        var wires = root.querySelector('[data-usn="wires"]');
+        var world = root.querySelector('[data-usn="world"]');
+        if (!map || !wires || !S.drag || S.mobile) {
+            return;
+        }
+        var L = layoutTree(buildTree());
+        S.layout = L;
+        wires.__usnSig = '';           // the drop's render redraws them whatever they look like
+        L.nodes.forEach(function (n) {
+            var el = n.kind === 'dev' ? map.querySelector('.usn-tile[data-mac="' + n.d.mac + '"]') :
+                map.querySelector('[data-usn-node="' + n.id + '"]');
+            if (el) {
+                el.style.left = n.x + 'px';
+                el.style.top = n.y + 'px';
+                el.classList.toggle('is-moving', n.kind === 'dev' && n.d.mac === S.drag.mac);
+            }
+        });
+        L.heads.forEach(function (hd) {
+            var el = map.querySelector('[data-usn-group="' + hd.g.id + '"]');
+            if (el) {
+                el.style.left = hd.x + 'px';
+                el.style.top = hd.y + 'px';
+                el.style.width = Math.max(NODE_W, hd.x2 - hd.x) + 'px';
+            }
+        });
+        L.links.forEach(function (lk) {
+            var c = lk[1];
+            var key = c.kind === 'dev' ? 'dev:' + c.d.mac : 'wan';
+            var g = wires.querySelector('[data-usn-wire="' + key + '"]');
+            if (!g) {
+                return;
+            }
+            if (g.querySelector('.usn-cut-a') || g.querySelector('.usn-link-join')) {
+                g.outerHTML = wireHtml(lk);          // a cut wire: redrawn whole (rare)
+                return;
+            }
+            var pts = wirePoints(lk[0], c);
+            var d0 = poly(pts, 0);
+            g.querySelectorAll('.usn-link-case, .usn-link-track, .usn-link-base, .usn-link-hit').forEach(function (el) {
+                el.setAttribute('d', d0);
+            });
+            var dl = g.querySelector('.usn-link-dl'), ul = g.querySelector('.usn-link-ul');
+            if (dl) {
+                dl.setAttribute('d', poly(pts, LANE));
+            }
+            if (ul) {
+                ul.setAttribute('d', poly(pts, -LANE));
+            }
+            var dot = g.querySelector('.usn-link-dot');
+            if (dot) {
+                var mp = midPoint(pts);
+                dot.setAttribute('cx', mp[0].toFixed(1));
+                dot.setAttribute('cy', mp[1].toFixed(1));
+            }
+        });
+        if (world && (L.w > parseFloat(world.style.width) || L.h > parseFloat(world.style.height))) {
+            world.style.width = L.w + 'px';
+            world.style.height = L.h + 'px';
+            wires.setAttribute('width', L.w);
+            wires.setAttribute('height', L.h);
+            wires.setAttribute('viewBox', '0 0 ' + L.w + ' ' + L.h);
+        }
+    }
+
+    /* the arrow keys move the device in focus while arranging (Shift: further) */
+    function keyMove(mac, key, far) {
+        var n = nodeOf(mac);
+        if (!n || !n.parent) {
+            return;
+        }
+        var step = far ? 5 * GRID : GRID;
+        var dx = key === 'ArrowLeft' ? -step : key === 'ArrowRight' ? step : 0;
+        var dy = key === 'ArrowUp' ? -step : key === 'ArrowDown' ? step : 0;
+        /* a run of key presses on one device is one step to undo */
+        var now = Date.now();
+        if (!S.keyRun || S.keyRun.mac !== mac || now - S.keyRun.t > 800) {
+            pushUndo();
+        }
+        S.keyRun = { mac: mac, t: now };
+        S.pins[mac] = pinAt(n, n.x + dx, n.y + dy);
+        S.pinsDirty = true;
+        renderMap();
+        arrangeUi();
+    }
+
+    /* Arrange keeps the layout before each move, so the last ones can be taken back one by one */
+    function pushUndo() {
+        S.undo = S.undo || [];
+        S.undo.push(JSON.stringify(S.pins));
+        if (S.undo.length > 50) {
+            S.undo.shift();
+        }
+    }
+
+    function undoMove() {
+        if (!S.arrange || !S.undo || !S.undo.length) {
+            return;
+        }
+        S.pins = JSON.parse(S.undo.pop());
+        S.keyRun = null;
+        S.pinsDirty = true;
+        renderMap();
+        arrangeUi();
+    }
+
+    function wheelHint() {
+        var c = canvasEl();
+        var h = c && c.querySelector('.usn-wheel-hint');
+        if (!c) {
+            return;
+        }
+        if (!h) {
+            h = document.createElement('div');
+            h.className = 'usn-wheel-hint';
+            h.setAttribute('aria-hidden', 'true');
+            h.textContent = t('wheelHint', 'Click the map, or hold Ctrl (⌘ on a Mac), to zoom with the wheel');
+            c.appendChild(h);
+        }
+        h.classList.add('is-on');
+        clearTimeout(S.wheelHintT);
+        S.wheelHintT = setTimeout(function () { h.classList.remove('is-on'); }, 1400);
+    }
+
+    function bindCanvas() {
+        var c = canvasEl();
+        var pts = {};
+        var drag = null;
+        var pinch = null;
+        var count = function () { return Object.keys(pts).length; };
+
+        /* --- auto-pan: drag a node to an edge and the map scrolls that way --- */
+        var apRaf = 0, apVel = null;
+        /* the node's pin from the latest pointer, compensating for any auto-pan of
+           the view since the drag began, so the node stays under the cursor */
+        function nodePin(n) {
+            var dx = drag.px - drag.x, dy = drag.py - drag.y;
+            var sx = S.view.x - drag.vx0, sy = S.view.y - drag.vy0;
+            return pinAt(n, drag.nx + (dx - sx) / S.view.k, drag.ny + (dy - sy) / S.view.k);
+        }
+        function apStop() {
+            apVel = null;
+            if (apRaf) { cancelAnimationFrame(apRaf); apRaf = 0; }
+        }
+        function autopanCheck() {
+            if (!drag || !drag.node || !drag.moved || !S.view) { apStop(); return; }
+            var r = c.getBoundingClientRect();
+            var EDGE = 64, MAX = 18, vx = 0, vy = 0;
+            var lx = drag.px - r.left, rx = r.right - drag.px, ty = drag.py - r.top, by = r.bottom - drag.py;
+            if (lx < EDGE) { vx = (EDGE - lx) / EDGE * MAX; }
+            else if (rx < EDGE) { vx = -(EDGE - rx) / EDGE * MAX; }
+            if (ty < EDGE) { vy = (EDGE - ty) / EDGE * MAX; }
+            else if (by < EDGE) { vy = -(EDGE - by) / EDGE * MAX; }
+            if (vx || vy) {
+                apVel = { x: vx, y: vy };
+                if (!apRaf) { apRaf = requestAnimationFrame(autopanTick); }
+            } else {
+                apStop();
+            }
+        }
+        function autopanTick() {
+            apRaf = 0;
+            if (!drag || !drag.node || !apVel || !S.view) { apVel = null; return; }
+            S.view = { x: S.view.x + apVel.x, y: S.view.y + apVel.y, k: S.view.k };
+            applyView(false);
+            var n = nodeOf(drag.node);
+            if (n && n.parent) {
+                S.drag = { mac: drag.node, pin: nodePin(n) };
+                if (!dragRaf) { dragRaf = requestAnimationFrame(dragFrame); }
+            }
+            autopanCheck();   /* keep going while the pointer stays near the edge */
+        }
+        c.addEventListener('pointerdown', function (e) {
+            if (S.mobile || (e.pointerType === 'mouse' && e.button !== 0)) {
+                return;
+            }
+            if (e.target.closest && e.target.closest('button, input, select, a, textarea, [data-usn="panel"], [data-usn="zoom"]')) {
+                return;
+            }
+            pts[e.pointerId] = { x: e.clientX, y: e.clientY };
+            var tileEl = S.arrange && e.target.closest ? e.target.closest('.usn-tile[data-mac]') : null;
+            var tn = tileEl ? nodeOf(tileEl.getAttribute('data-mac')) : null;
+            if (count() === 1 && tn && tn.parent && S.view) {
+                drag = { id: e.pointerId, x: e.clientX, y: e.clientY, px: e.clientX, py: e.clientY,
+                    vx0: S.view.x, vy0: S.view.y, moved: false, node: tn.d.mac, nx: tn.x, ny: tn.y };
+            } else if (count() === 1) {
+                drag = { id: e.pointerId, x: e.clientX, y: e.clientY, vx: S.view ? S.view.x : 0, vy: S.view ? S.view.y : 0, moved: false };
+            } else if (count() === 2) {
+                var p = Object.keys(pts).map(function (k) { return pts[k]; });
+                var r = c.getBoundingClientRect();
+                pinch = { d: Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y) || 1, k: S.view.k, x: S.view.x, y: S.view.y,
+                    cx: (p[0].x + p[1].x) / 2 - r.left, cy: (p[0].y + p[1].y) / 2 - r.top };
+                drag = null;
+            }
+        });
+        c.addEventListener('pointermove', function (e) {
+            if (!pts[e.pointerId] || !S.view) {
+                return;
+            }
+            pts[e.pointerId] = { x: e.clientX, y: e.clientY };
+            if (pinch && count() === 2) {
+                var p = Object.keys(pts).map(function (k) { return pts[k]; });
+                var r = c.getBoundingClientRect();
+                var k = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, pinch.k * (Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y) / pinch.d)));
+                var mx = (p[0].x + p[1].x) / 2 - r.left, my = (p[0].y + p[1].y) / 2 - r.top;
+                S.view = { x: mx - (pinch.cx - pinch.x) * (k / pinch.k), y: my - (pinch.cy - pinch.y) * (k / pinch.k), k: k };
+                S.suppressClick = true;
+                applyView(false);
+                return;
+            }
+            if (!drag || drag.id !== e.pointerId) {
+                return;
+            }
+            var dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+            if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 5) {
+                return;
+            }
+            if (!drag.moved) {
+                drag.moved = true;
+                closePop();
+                c.classList.add(drag.node ? 'is-moving' : 'is-panning');
+                try {
+                    c.setPointerCapture(e.pointerId);
+                } catch (err) { /* ignore */ }
+            }
+            if (drag.node) {
+                drag.px = e.clientX;
+                drag.py = e.clientY;
+                var n = nodeOf(drag.node);
+                if (n && n.parent) {
+                    /* screen pixels to map pixels (auto-pan compensated); the map is zoomed by k */
+                    S.drag = { mac: drag.node, pin: nodePin(n) };
+                    if (!dragRaf) {
+                        dragRaf = requestAnimationFrame(dragFrame);
+                    }
+                    autopanCheck();
+                }
+                return;
+            }
+            S.view = { x: drag.vx + dx, y: drag.vy + dy, k: S.view.k };
+            applyView(false);
+        });
+        var end = function (e) {
+            if (!pts[e.pointerId]) {
+                return;
+            }
+            delete pts[e.pointerId];
+            apStop();   /* stop any edge auto-pan */
+            if (drag && drag.moved) {
+                S.suppressClick = true;
+                setTimeout(function () { S.suppressClick = false; }, 0);
+            }
+            if (drag && drag.node && S.drag) {
+                if (dragRaf) {
+                    cancelAnimationFrame(dragRaf);
+                    dragRaf = 0;
+                }
+                if (JSON.stringify(S.pins[S.drag.mac] || null) !== JSON.stringify(S.drag.pin)) {
+                    pushUndo();
+                }
+                S.pins[S.drag.mac] = S.drag.pin;
+                S.drag = null;
+                S.pinsDirty = true;
+                c.classList.remove('is-moving');
+                renderMap();
+                arrangeUi();
+            }
+            if (pinch) {
+                setTimeout(function () { S.suppressClick = false; }, 0);
+            }
+            if (!count()) {
+                drag = null;
+                pinch = null;
+                c.classList.remove('is-panning', 'is-moving');
+            }
+        };
+        c.addEventListener('pointerup', end);
+        c.addEventListener('pointercancel', end);
+        /* the wheel zooms the map, except while the page itself scrolls and the map was not clicked:
+           then the page scrolls, and a hint says how to zoom */
+        c.addEventListener('pointerdown', function () { S.mapActive = true; });
+        c.addEventListener('pointerleave', function () { S.mapActive = false; });
+        c.addEventListener('wheel', function (e) {
+            if (!S.view || S.mobile) {
+                return;
+            }
+            var de = document.documentElement;
+            if (!e.ctrlKey && !e.metaKey && !S.mapActive && de.scrollHeight > window.innerHeight + 2) {
+                wheelHint();
+                return;
+            }
+            e.preventDefault();
+            closePop();
+            var r = c.getBoundingClientRect();
+            /* trackpad pinch arrives as ctrl+wheel with small steps */
+            zoomAt(Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0016)), e.clientX - r.left, e.clientY - r.top, false);
+        }, { passive: false });
+        c.addEventListener('keydown', function (e) {
+            if (e.target !== c || S.mobile) {
+                return;
+            }
+            var step = 60;
+            var v = S.view;
+            if (!v) {
+                return;
+            }
+            if (e.key === '+' || e.key === '=') {
+                zoomCentre(1.2);
+            } else if (e.key === '-' || e.key === '_') {
+                zoomCentre(1 / 1.2);
+            } else if (e.key === '0') {
+                fitView(true);
+            } else if (e.key.indexOf('Arrow') === 0) {
+                S.view = { x: v.x + (e.key === 'ArrowLeft' ? step : e.key === 'ArrowRight' ? -step : 0),
+                    y: v.y + (e.key === 'ArrowUp' ? step : e.key === 'ArrowDown' ? -step : 0), k: v.k };
+                applyView(true);
+            } else {
+                return;
+            }
+            e.preventDefault();
+        });
+        root.querySelector('[data-usn="zoom"]').addEventListener('click', function (e) {
+            var b = e.target.closest ? e.target.closest('button[data-usn-zoom]') : null;
+            if (!b) {
+                return;
+            }
+            closePop();
+            var z = b.getAttribute('data-usn-zoom');
+            if (z === 'in') {
+                zoomCentre(1.25);
+            } else if (z === 'out') {
+                zoomCentre(1 / 1.25);
+            } else {
+                fitView(true);
+            }
+        });
+    }
+
+    function renderAll() {
+        renderFilters();
+        renderRail();
+        renderStats();
+        renderMap();
+        renderPanel(false);
+    }
+
+    /* -------------------------------------------------------- block / allow */
+    var toastTimer = null;
+
+    function toast(text, kind, undoMac) {
+        var el = root.querySelector('.usn-toast');
+        if (!el) {
+            el = document.createElement('div');
+            el.className = 'usn-toast';
+            el.setAttribute('role', 'status');
+            el.setAttribute('aria-live', 'polite');
+            root.appendChild(el);
+            el.addEventListener('click', function (e) {
+                var b = e.target.closest ? e.target.closest('[data-usn-undo]') : null;
+                if (b) {
+                    el.classList.remove('is-on');
+                    var um = b.getAttribute('data-usn-undo');
+                    if (el.classList.contains('is-forgot')) {
+                        unforgetDevice(um, S.undo && S.undo.mac === um ? S.undo.label : null, S.undo && S.undo.mac === um ? S.undo.pin : null);
+                    } else {
+                        toggleBlock(um);
+                    }
+                }
+            });
+        }
+        var icon = kind === 'blocked' ? 'fa-lock' : kind === 'allowed' ? 'fa-lock-open' : kind === 'info' ? 'fa-copy' : kind === 'cable' ? 'fa-ethernet' :
+            kind === 'forgot' ? 'fa-eraser' : 'fa-triangle-exclamation';
+        el.className = 'usn-toast is-' + kind;
+        el.innerHTML = '<i class="fa ' + icon + '" aria-hidden="true"></i><span></span>' +
+            (undoMac ? '<button type="button" data-usn-undo="' + esc(undoMac) + '">' + esc(t('undo', 'Undo')) + '</button>' : '');
+        el.querySelector('span').textContent = text;
+        void el.offsetWidth;            // restart the slide-in
+        el.classList.add('is-on');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () { el.classList.remove('is-on'); }, kind === 'error' ? 6000 : kind === 'forgot' ? 8000 : 4500);
+    }
+
+    /* block or allow at once on screen (the animation runs while the firewall saves it) */
+    function toggleBlock(mac) {
+        var d = S.devices[mac];
+        if (!d || !S.canBlock || mac in S.pending) {
+            return;
+        }
+        var on = !S.blocked[mac];
+        var name = label(d);
+        if (on && mac === S.self) {
+            toast(t('selfDevice', 'This is the device you are using') + ': ' + t('selfBlock', 'blocking it would lock you out.'), 'error');
+            return;
+        }
+        S.pending[mac] = on;
+        S.anim[mac] = { kind: on ? 'cut' : 'join', t: Date.now() };
+        if (on) {
+            S.blocked[mac] = true;
+        } else {
+            delete S.blocked[mac];
+        }
+        renderAll();
+        Promise.resolve({}).then(function (res) { /* read-only fork: device blocking disabled */
+            delete S.pending[mac];
+            if (res && res.result === 'saved') {
+                if (res.settings && Array.isArray(res.settings.blocked)) {
+                    var blocked = {};
+                    res.settings.blocked.forEach(function (m) {
+                        blocked[normMac(m)] = true;
+                    });
+                    Object.keys(S.pending).forEach(function (m) {
+                        if (S.pending[m]) {
+                            blocked[m] = true;
+                        } else {
+                            delete blocked[m];
+                        }
+                    });
+                    S.blocked = blocked;
+                }
+                toast(on ? name + ' ' + t('isBlocked', 'is blocked: nothing gets through the firewall.') :
+                    name + ' ' + t('isAllowed', 'is allowed again.'), on ? 'blocked' : 'allowed', mac);
+            } else {
+                /* back to how it was, without a show */
+                delete S.anim[mac];
+                if (on) {
+                    delete S.blocked[mac];
+                } else {
+                    S.blocked[mac] = true;
+                }
+                toast((res && (res.error || res.errorMessage)) || t('blockError', 'Could not save. Try again.'), 'error');
+            }
+            renderAll();
+            refreshPop();
+        });
+        /* drop the animation class once it has played, so a later render never replays it */
+        setTimeout(function () {
+            var a = S.anim[mac];
+            if (a && Date.now() - a.t >= 1500) {
+                delete S.anim[mac];
+                var el = root.querySelector('.usn-tile[data-mac="' + mac + '"]');
+                if (el) {
+                    el.classList.remove('is-cutting', 'is-joining');
+                }
+                renderMap();          // the cable drops its animation too
+                refreshPop();
+            }
+        }, 1650);
+    }
+
+    /* -------------------------------------------------------- device panel
+     * Click a device: a panel on the right (a sheet from the bottom on a phone) with
+     * Overview, Settings (name, icon, connected via, link, what connects through it) and
+     * Rules (block / allow, the profiles it is in).
+     */
+    function panelEl() {
+        return root.querySelector('[data-usn="panel"]');
+    }
+
+    function openDevice(mac, tab) {
+        if (!S.devices[mac]) {
+            return;
+        }
+        var same = S.selected === mac;
+        S.selected = mac;
+        S.panelTab = tab || (same ? S.panelTab : 'overview') || 'overview';
+        S.panelMsg = '';
+        if (!same) {
+            S.rules = null;
+            S.forgetAsk = '';
+            S.forgetMsg = '';
+        }
+        renderPanel(true);
+        renderMap();
+        var p = panelEl();
+        if (p) {
+            var first = p.querySelector('[data-usn-tab="' + S.panelTab + '"]');
+            if (first) {
+                first.focus({ preventScroll: true });
+            }
+        }
+    }
+
+    function closePanel() {
+        var mac = S.selected;
+        S.selected = null;
+        var p = panelEl();
+        if (p) {
+            p.classList.remove('is-open');
+            p.setAttribute('aria-hidden', 'true');
+        }
+        renderMap();
+        var el = mac && root.querySelector('.usn-tile[data-mac="' + mac + '"]');
+        if (el) {
+            el.focus({ preventScroll: true });
+        }
+    }
+
+    function infoRows(rowsList) {
+        return '<table class="usn-info"><tbody>' + rowsList.map(function (r) {
+            return '<tr><th>' + esc(r[0]) + '</th><td>' + r[1] + '</td></tr>';
+        }).join('') + '</tbody></table>';
+    }
+
+    /* its Wi-Fi, as its access point sees it */
+    function wifiRows(mac) {
+        var w = AP && wifiOf(mac);
+        if (!w) {
+            return [];
+        }
+        var net = '<b>' + esc(w.ssid) + '</b>' + (w.band ? ' · ' + esc(AP.band(w.band)) : '') + (w.now && w.channel ? ' · ' + esc(t('channel', 'channel') + ' ' + w.channel) : '');
+        if (!w.now) {
+            return [[t('wifi', 'Wi-Fi'), net + ' <small>' + esc(t('lastOn', 'last seen') + ' ' + new Date(w.t * 1000).toLocaleString()) + '</small>']];
+        }
+        return [
+            [t('wifi', 'Wi-Fi'), net],
+            [t('signal', 'Signal'), !w.signal ? '&mdash;' : AP.bars(w.signal, sigText(w)) + ' ' + esc(w.signal + ' dBm') + ' <small>' + esc(AP.word(w.signal, t)) + '</small>'],
+            [t('linkSpeed', 'Wi-Fi link'), w.down || w.up ? '↓ ' + esc(w.down) + ' · ↑ ' + esc(w.up) + ' Mb/s' : '&mdash;']
+        ];
+    }
+
+    /* an access point: how it is doing */
+    function apCard(mac) {
+        var a = S.apOf[mac];
+        if (!a || !AP) {
+            return '';
+        }
+        var head = '<section class="usn-p-card usn-ap-card"><h4><i class="fa fa-wifi" aria-hidden="true"></i> ' + esc(t('ap', 'Access point')) + '</h4>';
+        if (!a.ok) {
+            return head + '<p class="usn-ap-err">' + esc(a.error) + '</p><button type="button" class="btn btn-default btn-sm" data-usn-act="aps">' + esc(t('aps', 'Access points')) + '</button></section>';
+        }
+        var memPct = a.mem && a.mem[0] ? Math.round(100 * (1 - a.mem[1] / a.mem[0])) + '%' : '';
+        return head + '<ul class="usn-ap-nets">' + (a.radios || []).map(function (r) {
+            return '<li><b>' + esc(r.ssid) + '</b> ' + esc([AP.band(r.band), r.channel ? t('channel', 'channel') + ' ' + r.channel : '',
+                r.busy === null || r.busy === undefined ? '' : r.busy + '% ' + t('busy', 'busy')].filter(Boolean).join(' · ')) + '<span class="usn-ap-n">' + esc(r.clients) + '</span></li>';
+        }).join('') + '</ul>' + infoRows([
+            [t('model', 'Model'), esc(a.model) || '&mdash;'],
+            [t('firmware', 'Firmware'), esc(a.os) + (a.uniwrt ? '<br>UniWRT ' + esc(a.uniwrt) : '')],
+            [t('upFor', 'Running for'), esc(AP.dur(a.uptime))],
+            [t('loadMem', 'Load · memory'), esc([a.load, memPct].filter(function (x) { return x !== ''; }).join(' · '))]
+        ]) + '<p><a class="btn btn-default btn-sm" href="/ui/vantage/wifi#points">' + esc(t('apWifi', a.manage ? 'Wi-Fi settings' : 'Wi-Fi page')) + '</a></p></section>';
+    }
+
+    function panelOverview(d) {
+        var mac = d.mac;
+        var net = S.interfaces.filter(function (i) { return i.id === d.ifid; })[0];
+        var up = parentOf(mac);
+        var lt = linkType(mac, up && S.devices[up] ? up : '');
+        return '<div class="usn-p-chips"><span class="usn-chip usn-chip-' + (d.online ? 'ok' : 'neutral') + '">' +
+            esc(d.online ? t('online', 'Online') : t('offline', 'Offline')) + '</span>' +
+            (S.blocked[mac] ? '<span class="usn-chip usn-chip-crit"><i class="fa fa-lock"></i> ' + esc(t('blocked', 'Blocked')) + '</span>' : '') +
+            '<span class="usn-chip usn-chip-neutral usn-chip-link is-' + lt + '">' + esc(t('link_' + lt, LINK_NAMES[lt])) + '</span></div>' +
+            '<div class="usn-p-rate" data-usn-panel-rate></div>' + apCard(mac) +
+            infoRows(wifiRows(mac).concat([
+                [t('ip', 'IP address'), d.ips.length ? d.ips.map(esc).join('<br>') : '&mdash;'],
+                [t('mac', 'MAC address'), '<code>' + esc(mac) + '</code>'],
+                [t('vendor', 'Vendor'), esc(d.vendor) || '&mdash;'],
+                [t('data24', 'Data, 24 h'), S.usage ? '↓ ' + esc(fmtBytesLong(((S.usage[mac] || {}).day || [0])[0])) + ' · ↑ ' +
+                    esc(fmtBytesLong(((S.usage[mac] || {}).day || [0, 0])[1])) : '&mdash;'],
+                [t('dataAll', 'Data, all time'), S.usage ? '↓ ' + esc(fmtBytesLong(((S.usage[mac] || {}).all || [0])[0])) + ' · ↑ ' +
+                    esc(fmtBytesLong(((S.usage[mac] || {}).all || [0, 0])[1])) +
+                    ((S.usage[mac] || {}).first ? ' <small>' + esc(t('since', 'since') + ' ' + new Date(S.usage[mac].first * 1000).toLocaleDateString()) + '</small>' : '') : '&mdash;'],
+                [t('dns24', 'DNS lookups, 24 h'), dnsHtml(d)],
+                [t('hostname', 'Hostname'), esc(d.hostname) || '&mdash;'],
+                [t('network', 'Network'), esc(net ? net.name : d.ifname) || '&mdash;'],
+                [t('via', 'Connected via'), up && S.devices[up] ? '<a href="#" data-usn-goto="' + esc(up) + '">' + esc(label(S.devices[up])) + '</a>' :
+                    esc(t('viaNetwork', 'Directly to') + ' ' + (net ? net.name : t('network', 'the network')))],
+                [t('port', 'Firewall port'), portText(mac)],
+                [t('throughThis', 'Through this'), (S.kids[mac] || []).length ? String(countUnder(mac)) + ' ' + esc(t('devices', 'devices').toLowerCase()) : '&mdash;']
+            ])) + twinsRow(d) + forgetCard(d);
+    }
+
+    /* ------------------------------------------------ the same name on two devices
+     * A computer with Ethernet and Wi-Fi gives the same hostname on both, so it shows as two
+     * devices. Only a hint: blocks, profiles and the layout stay per MAC. Generic names
+     * ("iPhone", "android", "*") prove nothing and never match.
+     */
+    var GENERIC_HOSTS = /^(|\*|localhost|unknown|none|android|android-[0-9a-f]+|iphone|ipad|ipod|macbook|macbook-air|macbook-pro|imac|galaxy|phone|tablet|laptop|desktop|pc|computer|host|client|device|raspberrypi|ubuntu|debian|espressif|esp[-_]?[0-9a-f]*|wlan0|eth0|dhcp|amazon|echo|chromecast|google-home|tv|smarttv)$/;
+
+    function nameKey(name) {
+        var h = String(name || '').trim().toLowerCase().replace(/\.$/, '').split('.')[0];
+        return GENERIC_HOSTS.test(h) || !/[a-z]/.test(h) ? '' : h;
+    }
+
+    /* a MAC the device made up for one network (phones' "private Wi-Fi address"): second hex digit 2, 6, A or E */
+    function privateMac(mac) {
+        return /^.[26ae]/i.test(String(mac || ''));
+    }
+
+    var nameIdx = { of: null, by: {} };     /* name -> MACs, built once per set of devices */
+
+    function sameName(d, devices) {
+        var k = nameKey(d && d.hostname);
+        if (!k) {
+            return [];
+        }
+        devices = devices || S.devices;
+        if (nameIdx.of !== devices) {
+            nameIdx = { of: devices, by: {} };
+            Object.keys(devices).forEach(function (m) {
+                var x = nameKey(devices[m].hostname);
+                if (x) {
+                    (nameIdx.by[x] = nameIdx.by[x] || []).push(m);
+                }
+            });
+        }
+        return (nameIdx.by[k] || []).filter(function (m) {
+            var o = devices[m];
+            /* two phones of one model share a name: two private addresses online at once are two devices */
+            return m !== d.mac && o && !(d.online && o.online && privateMac(d.mac) && privateMac(m));
+        }).map(function (m) { return devices[m]; });
+    }
+
+    function twinsRow(d) {
+        var tw = sameName(d);
+        if (!tw.length) {
+            return '';
+        }
+        var links = tw.map(function (o) {
+            var how = [o.online ? t('online', 'Online').toLowerCase() : t('offline', 'Offline').toLowerCase(), o.ips[0] || ''].filter(Boolean).join(', ');
+            return '<a href="#" data-usn-goto="' + esc(o.mac) + '">' + esc(label(o)) + '</a> <small>(' + esc(how) + ')</small>';
+        }).join(', ');
+        var why = privateMac(d.mac) || tw.some(function (o) { return privateMac(o.mac); }) ?
+            t('twinPrivate', 'probably the same device on a private Wi-Fi address (phones make up a new one per network)') :
+            t('twinAdapter', 'probably the same computer\'s other network adapter (Wi-Fi and Ethernet)');
+        return '<p class="usn-twins" data-usn="twins"><i class="fa fa-clone" aria-hidden="true"></i> ' +
+            esc(t('twinSame', 'Same name as')) + ' ' + links + ': ' + esc(why) + '.</p>';
+    }
+
+    /* "Forget this device": for an offline device the user knows is gone (a visitor's phone) */
+    function forgetCard(d) {
+        if (d.online) {
+            return '';
+        }
+        var mac = d.mac;
+        var l = S.labels[mac];
+        var named = !!(l && (l.name || (l.icon && l.icon !== 'auto')));
+        var html = '<section class="usn-p-card usn-forget" data-usn="forget"><h4><i class="fa fa-eraser"></i> ' +
+            esc(t('forgetTitle', 'Forget this device')) + '</h4>';
+        if (S.blocked[mac]) {
+            return html + '<p class="usn-hint">' + esc(t('forgetBlocked', 'It is blocked, so it stays on the map. Allow it first if it is gone for good.')) + '</p></section>';
+        }
+        if (S.forgetAsk === mac) {
+            return html + '<p>' + esc(t('forgetAsk', 'Remove') + ' ' + label(d) + ' ' + t('forgetAsk2', 'from the map?') + ' ' +
+                (named ? t('forgetNamed', 'Its name and icon go too.') + ' ' : '') +
+                t('forgetBack', 'If it ever connects again, it comes back as a new device.')) + '</p>' +
+                '<div class="usn-p-actions"><button type="button" class="btn btn-default" data-usn-act="forget-no">' + esc(t('cancel', 'Cancel')) + '</button>' +
+                '<button type="button" class="btn btn-danger" data-usn-act="forget-yes"><i class="fa fa-eraser"></i> ' + esc(t('forget', 'Forget')) + '</button></div>' +
+                '<div class="usn-dialog-msg" role="alert">' + esc(S.forgetMsg || '') + '</div></section>';
+        }
+        return html + '<p>' + esc(t('forgetText', 'Gone for good, like a guest\'s phone? Remove it from the map. Everything else stays as it is, and it comes back if it connects again.')) + '</p>' +
+            '<button type="button" class="btn btn-default btn-sm" data-usn-act="forget"><i class="fa fa-eraser"></i> ' + esc(t('forgetTitle', 'Forget this device')) + '</button>' +
+            '<div class="usn-dialog-msg" role="alert">' + esc(S.forgetMsg || '') + '</div></section>';
+    }
+
+    var FORGET_REASONS = {
+        blocked: 'It is blocked, so it stays on the map. Allow it first.',
+        quarantine: 'It is quarantined after a new-device alert. Release or block it in Shield first.',
+        profile: 'It is in a profile. Take it out of the profile in Shield first.'
+    };
+
+    function forgetDevice(mac) {
+        var d = S.devices[mac];
+        if (!d || d.online || mac in S.forgetting) {
+            return;
+        }
+        var name = label(d);
+        var when = Math.floor(Date.now() / 1000);
+        S.forgetMsg = '';
+        S.forgetting[mac] = when;
+        postJson('/api/vantage/networkmap/forget', { mac: mac }).then(function (res) {
+            delete S.forgetting[mac];
+            if (!res || res.result !== 'saved') {
+                S.forgetMsg = res && res.reason ? t('forgetWhy_' + res.reason, FORGET_REASONS[res.reason] || '') :
+                    (res && (res.error || res.errorMessage)) || t('saveError', 'Could not save. Try again.');
+                S.forgetAsk = '';
+                renderPanel(true);
+                return;
+            }
+            S.forgotten[mac] = when;
+            delete S.labels[mac];
+            delete S.devices[mac];
+            S.forgetAsk = '';
+            S.undo = { mac: mac, label: res.label || null, pin: res.pin || null };
+            delete S.pins[mac];
+            if (S.selected === mac) {
+                closePanel();
+            }
+            renderAll();
+            toast(name + ' ' + t('isForgotten', 'is forgotten. It comes back if it connects again.'), 'forgot', mac);
+        });
+    }
+
+    /* Undo: the device and its name are back as they were */
+    function unforgetDevice(mac, labelData, pin) {
+        S.unforgetting[mac] = true;
+        delete S.forgotten[mac];
+        if (pin) {
+            S.pins[mac] = pin;
+        }
+        postJson('/api/vantage/networkmap/unforget', { mac: mac, label: labelData || null, pin: pin || null }).then(function (res) {
+            delete S.unforgetting[mac];
+            if (!res || res.result !== 'saved') {
+                toast((res && (res.error || res.errorMessage)) || t('saveError', 'Could not save. Try again.'), 'error');
+            }
+            refresh(false);
+        });
+    }
+
+    /* a forgotten device connected again: it is shown as it is now, and leaves the list (once) */
+    function cameBack(mac) {
+        if (mac in S.unforgetting) {
+            return;
+        }
+        S.unforgetting[mac] = true;
+        delete S.forgotten[mac];
+        postJson('/api/vantage/networkmap/unforget', { mac: mac }).then(function () {
+            delete S.unforgetting[mac];
+        });
+    }
+
+    /*
+     * DNS lookups per device (Privacy's statistics). Never holds up the map: asked on its own,
+     * at most once a minute (the firewall counts every 5 minutes), whatever the answer was
+     * (no Privacy privilege, AdGuard Home away); the open panel is redrawn when it lands.
+     */
+    function loadDns() {
+        if (Date.now() - (S.dnsAt || 0) < 60000) {
+            return;
+        }
+        S.dnsAt = Date.now();
+        Promise.resolve(null).then(function (r) { /* read-only fork: per-device DNS (Privacy) removed */
+            if (r && r.ok && r.clients) {
+                S.dns = r;
+                if (S.selected) {
+                    renderPanel();
+                }
+            }
+        });
+    }
+
+    /* DNS lookups of the device (by MAC: all its addresses, IPv6 too), with the share blocked */
+    function dnsHtml(d) {
+        if (!S.dns) {
+            return '&mdash;';
+        }
+        var tot = 0;
+        var blk = 0;
+        var seen = false;
+        var m = S.dns.macs && S.dns.macs[d.mac];
+        if (m) {
+            seen = true;
+            tot = m.total || 0;
+            blk = m.blocked || 0;
+        }
+        (m ? [] : d.ips).forEach(function (ip) {
+            var c = S.dns.clients[ip];
+            if (c) {
+                seen = true;
+                tot += c.total || 0;
+                blk += c.blocked || 0;
+            }
+        });
+        var link = d.ips.length ? ' <a class="usn-p-dnslink" href="/ui/vantage/shield#privacy&dev=' + encodeURIComponent(d.ips[0]) + '">' +
+            esc(t('dnsLog', 'Query log')) + ' <i class="fa fa-arrow-right"></i></a>' : '';
+        if (!seen) {
+            return esc(S.dns.top_only ? t('dnsNotTop', 'not among the busiest') : t('dnsNone', 'none')) + link;
+        }
+        var nf = function (n) { return Number(n).toLocaleString(); };
+        return esc(nf(tot)) + (S.dns.top_only ? '' : ' <small class="usn-p-dnsblk' + (blk ? ' is-blocked' : '') + '">· ' + esc(nf(blk)) + ' ' +
+            esc(t('dnsBlocked', 'blocked')) + (tot ? ' (' + Math.round(100 * blk / tot) + '%)' : '') + '</small>') + link;
+    }
+
+    function portText(mac) {
+        if (parentOf(mac) && S.devices[parentOf(mac)]) {
+            return '&mdash;';
+        }
+        var po = portOf(mac);
+        if (!po) {
+            return S.ports.length ? esc(t('portNotDetected', 'not detected')) : '&mdash;';
+        }
+        return esc(po.p.label + ' · ' + po.p.name) + ' <small class="usn-p-how">' + esc(po.how === 'set' ? t('portSet', 'set by you') :
+            po.how === 'learned' ? t('portLearned', 'seen there') : t('portDetected', 'detected')) + '</small>';
+    }
+
+    function countUnder(mac) {
+        return (S.kids[mac] || []).reduce(function (n, m) { return n + 1 + countUnder(m); }, 0);
+    }
+
+    function panelSettings(d) {
+        var mac = d.mac;
+        var l = S.labels[mac] || null;
+        var current = (l && l.icon && ICONS[l.icon]) ? l.icon : 'auto';
+        var guess = guessIcon(d);
+        var net = S.interfaces.filter(function (i) { return i.id === d.ifid; })[0];
+        var icons = '<button type="button" class="usn-icon-opt" data-icon="auto" aria-pressed="' + (current === 'auto') + '" title="Auto">' +
+            '<i class="fa ' + ICONS[guess] + '"></i><span>Auto</span></button>';
+        Object.keys(ICONS).forEach(function (k) {
+            icons += '<button type="button" class="usn-icon-opt" data-icon="' + k + '" aria-pressed="' + (current === k) + '" title="' + esc(ICON_LABELS[k]) + '">' +
+                '<i class="fa ' + ICONS[k] + '"></i><span>' + esc(ICON_LABELS[k]) + '</span></button>';
+        });
+        var link = l && l.link ? l.link : '';
+        var up = parentOf(mac);
+        var auto = up && S.devices[up] ? (autoParent(mac) === up ? 'wifi' : autoLink(up)) : isOwnCable(mac) ? 'cable' : 'net';
+        var seg = [['', t('linkAuto', 'Auto') + ' (' + t('link_' + auto, LINK_NAMES[auto]) + ')'], ['cable', t('link_cable', 'Cable')], ['wifi', t('link_wifi', 'Wi-Fi')]]
+            .map(function (o) {
+                return '<label class="usn-seg-opt"><input type="radio" name="usn-link" value="' + o[0] + '"' + (link === o[0] ? ' checked' : '') + '><span>' + esc(o[1]) + '</span></label>';
+            }).join('');
+        return '<div class="usn-p-form">' +
+            '<div class="form-group"><label for="usn-name">' + esc(t('name', 'Name')) + '</label>' +
+            '<input id="usn-name" type="text" class="form-control" maxlength="64" autocomplete="off" value="' + esc(l && l.name ? l.name : '') +
+            '" placeholder="' + esc(d.hostname || d.vendor || d.ips[0] || d.mac) + '"></div>' +
+            '<div class="form-group"><label>' + esc(t('icon', 'Icon')) + '</label><div class="usn-icon-grid">' + icons + '</div></div>' +
+            viaHtml(d, net) + portSelect(d) +
+            '<div class="form-group"><label>' + esc(t('link', 'Connection')) + '</label><div class="usn-seg" role="radiogroup">' + seg + '</div>' +
+            '<small class="usn-hint">' + esc(t('linkHint', 'How its wire is drawn. Under an access point it is Wi-Fi, under a switch a cable, otherwise "through the network".')) + '</small></div>' +
+            '<div class="usn-dialog-msg" role="alert">' + esc(S.panelMsg || '') + '</div>' +
+            '<div class="usn-p-actions">' +
+            (l && (l.name || l.icon) ? '<button type="button" class="btn btn-default" data-usn-act="reset">' + esc(t('reset', 'Reset name and icon')) + '</button>' : '') +
+            '<button type="button" class="btn btn-primary" data-usn-act="save">' + esc(t('save', 'Save')) + '</button></div></div>';
+    }
+
+    /* which of the firewall's ports its cable is in (for what plugs straight into it) */
+    function portSelect(d) {
+        if (!S.ports.length) {
+            return '';
+        }
+        var l = S.labels[d.mac];
+        var set = l && l.port && portByName(l.port) ? l.port : '';
+        var det = detectedPort(d);
+        var wan = wanPort();
+        return '<div class="form-group"><label for="usn-port">' + esc(t('port', 'Firewall port')) + '</label>' +
+            '<select id="usn-port" class="form-control"><option value="">' + esc(t('portAuto', 'Auto') + ' (' +
+                (det ? t('portDetected', 'detected') + ': ' + det.p.label : t('portNotDetected', 'not detected')) + ')') + '</option>' +
+            S.ports.map(function (p) {
+                return '<option value="' + esc(p.name) + '"' + (set === p.name ? ' selected' : '') + '>' +
+                    esc(p.label + ' · ' + p.name + (p === wan ? ' · WAN' : '') + ' · ' + (p.up ? t('portUp', 'connected') : t('portDown', 'no cable'))) + '</option>';
+            }).join('') + '</select>' +
+            '<small class="usn-hint">' + esc(t('portHint', 'Where its cable goes into the firewall, when it plugs straight in (not through an access point or switch). Moved it? Pick the new port, or click its cable on the map.')) + '</small></div>';
+    }
+
+    function panelRules(d) {
+        var mac = d.mac;
+        var blocked = !!S.blocked[mac];
+        var mine = mac === S.self;
+        var html = '<section class="usn-p-card' + (blocked ? ' is-blocked' : '') + '"><h4><i class="fa fa-' + (blocked ? 'lock' : 'lock-open') + '"></i> ' +
+            esc(blocked ? t('blocked', 'Blocked') : t('allowed', 'Allowed')) + '</h4><p>' +
+            esc(blocked ? t('blockedText', 'Nothing gets through the firewall to or from this device.') :
+                t('allowedText', 'Block it to cut it off completely: no Internet, no other networks, not even the firewall.')) + '</p>';
+        if (!S.canBlock) {
+            html += '<p class="usn-hint">' + esc(t('noBlock', 'Device blocking is not available in this build.')) + '</p>';
+        } else if (mine && !blocked) {
+            html += '<p class="usn-hint">' + esc(t('selfDevice', 'This is the device you are using')) + '.</p>';
+        } else {
+            html += '<button type="button" class="btn ' + (blocked ? 'btn-success' : 'btn-danger') + '" data-usn-act="block">' +
+                '<i class="fa fa-' + (blocked ? 'lock-open' : 'lock') + '"></i> ' + esc(blocked ? t('allowDevice', 'Allow device') : t('blockDevice', 'Block device')) + '</button>';
+        }
+        html += '</section><section class="usn-p-card"><h4><i class="fa fa-user-group"></i> ' + esc(t('profiles', 'Profiles')) + '</h4>';
+        if (S.rules === null) {
+            html += '<p class="usn-hint"><i class="fa fa-spinner fa-pulse"></i></p>';
+            loadRules();
+        } else if (S.rules === false) {
+            html += '<p>' + esc(t('rulesShield', 'Pause, bedtime and stricter browsing are set in profiles, in Shield.')) + '</p>';
+        } else {
+            var mineProfiles = S.rules.profiles.filter(function (p) { return p.devices.indexOf(mac) !== -1; });
+            var state = {};
+            (S.rules.states || []).forEach(function (x) { state[x.uuid] = x; });
+            html += mineProfiles.length ? '<ul class="usn-p-list">' + mineProfiles.map(function (p) {
+                var st = state[p.uuid] || {};
+                var what = [p.strict ? t('strict', 'Stricter browsing') : '', p.bedtime ? t('bedtime', 'Bedtime') + ' ' + p.wd_from + '–' + p.wd_to : '']
+                    .filter(Boolean).join(' · ');
+                return '<li><b>' + esc(p.name) + '</b>' + (st.state === 'paused' ? ' <span class="usn-chip usn-chip-warn">' + esc(t('paused', 'Paused')) + '</span>' :
+                    st.state === 'bedtime' ? ' <span class="usn-chip usn-chip-neutral">' + esc(t('bedtime', 'Bedtime')) + '</span>' : '') +
+                    (what ? '<small>' + esc(what) + '</small>' : '') + '</li>';
+            }).join('') + '</ul>' : '<p>' + esc(t('noProfile', 'Not in any profile.')) + '</p>';
+            if (S.rules.quarantine.indexOf(mac) !== -1) {
+                html += '<p><span class="usn-chip usn-chip-warn">' + esc(t('quarantined', 'Quarantined')) + '</span></p>';
+            }
+        }
+        html += '<a class="btn btn-default btn-sm" href="/ui/vantage/shield#profiles">' + esc(t('openProfiles', 'Open profiles')) + ' <i class="fa fa-arrow-right"></i></a></section>';
+        return html;
+    }
+
+    /* the address of a page, as this GUI's own menu has it (so only what is installed and allowed) */
+    function menuLink(prefix) {
+        var a = document.querySelector('#mainmenu a[href^="' + prefix + '"]');
+        return a ? a.getAttribute('href') : '';
+    }
+
+    /* where in OPNsense to change things about this device: each says where it goes; what the
+       page needs (the MAC, the IP) is copied first */
+    function manageActions(d) {
+        var ip4 = d.ips.filter(function (i) { return i.indexOf(':') === -1; })[0] || '';
+        var ip = ip4 || d.ips[0] || '';
+        var host = (S.labels[d.mac] && S.labels[d.mac].name) || d.hostname || '';
+        var out = [];
+        var add = function (icon, title, where, href, copy, note) {
+            if (href) {
+                out.push({ icon: icon, title: title, where: where, href: href, copy: copy || '', note: note || '' });
+            }
+        };
+        var res = t('reserve', 'Give it a fixed IP address');
+        var resText = t('reserveText', 'Add a reservation with its MAC address');
+        if (menuLink('/ui/kea/')) {
+            add('fa-thumbtack', res, 'Services › Kea DHCP › Kea DHCPv4 › Reservations', menuLink('/ui/kea/dhcp/v4') && '/ui/kea/dhcp/v4#reservations', d.mac, resText);
+        }
+        if (menuLink('/ui/dnsmasq/')) {
+            add('fa-thumbtack', res, 'Services › Dnsmasq DNS & DHCP › Hosts', '/ui/dnsmasq/settings#hosts', d.mac, resText);
+        }
+        if (menuLink('/services_dhcp.php')) {
+            add('fa-thumbtack', res, 'Services › ISC DHCPv4 › ' + (d.ifname || 'LAN') + ' › static mapping',
+                '/services_dhcp_edit.php?if=' + encodeURIComponent(d.ifid || 'lan') + '&mac=' + encodeURIComponent(d.mac) +
+                (host ? '&hostname=' + encodeURIComponent(host.replace(/[^A-Za-z0-9-]/g, '-')) : ''), d.mac, resText);
+        }
+        add('fa-signature', t('dnsName', 'Give it a name in local DNS'), 'Services › Unbound DNS › Overrides', menuLink('/ui/unbound/overrides'), ip,
+            t('dnsText', 'Other devices then find it by name'));
+        add('fa-list-check', t('fwRules', 'Firewall rules for it'), 'Firewall › Rules', menuLink('/ui/firewall/filter') || menuLink('/firewall_rules.php'), ip,
+            t('fwText', 'Allow or block single ports or services'));
+        add('fa-gauge', t('shaper', 'Limit its speed'), 'Firewall › Shaper', menuLink('/ui/trafficshaper'), ip,
+            t('shaperText', 'A pipe and a rule with its address'));
+        add('fa-power-off', t('wol', 'Wake it up'), 'Services › Wake on LAN', menuLink('/ui/wol'), d.mac, t('wolText', 'Wake on LAN with its MAC address'));
+        add('fa-satellite-dish', t('ping', 'Ping it'), 'Interfaces › Diagnostics › Ping', menuLink('/ui/diagnostics/ping'), ip);
+        add('fa-route', t('trace', 'Trace the route to it'), 'Interfaces › Diagnostics › Trace Route', menuLink('/ui/diagnostics/traceroute'), ip);
+        add('fa-table-list', t('leases', 'DHCP leases'), 'Services › DHCP › Leases',
+            menuLink('/ui/kea/dhcp/leases4') || menuLink('/ui/dnsmasq/leases') || menuLink('/status_dhcp_leases.php'), d.mac);
+        add('fa-network-wired', t('arp', 'ARP table'), 'Interfaces › Diagnostics › ARP Table', menuLink('/ui/diagnostics/interface/arp'), d.mac);
+        return out;
+    }
+
+    function panelManage(d) {
+        var acts = manageActions(d);
+        S.manage = acts;
+        return '<p class="usn-hint usn-p-lead">' + esc(t('manageLead', 'Change this device in OPNsense. Each opens the right page in a new tab; what it needs is copied first.')) + '</p>' +
+            (acts.length ? '<div class="usn-acts">' + acts.map(function (a, i) {
+                return '<a class="usn-act" href="' + esc(a.href) + '" target="_blank" rel="noopener" data-usn-manage="' + i + '">' +
+                    '<span class="usn-act-icon"><i class="fa ' + a.icon + '" aria-hidden="true"></i></span>' +
+                    '<span class="usn-act-text"><b>' + esc(a.title) + '</b><small>' + esc(a.where) + '</small>' +
+                    (a.copy ? '<small class="usn-act-copy"><i class="fa fa-copy"></i> ' + esc(a.copy) + (a.note ? ' · ' + esc(a.note) : '') + '</small>' : '') +
+                    '</span><i class="fa fa-arrow-up-right-from-square usn-act-go" aria-hidden="true"></i></a>';
+            }).join('') + '</div>' : '<p>' + esc(t('noManage', 'Nothing to manage here with your privileges.')) + '</p>');
+    }
+
+    function copyText(text) {
+        if (!text) {
+            return Promise.resolve(false);
+        }
+        try {
+            if (navigator.clipboard && window.isSecureContext) {
+                return navigator.clipboard.writeText(text).then(function () { return true; }, function () { return false; });
+            }
+        } catch (e) { /* fall through */ }
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        var ok = false;
+        try {
+            ok = document.execCommand('copy');
+        } catch (e) { /* ignore */ }
+        document.body.removeChild(ta);
+        return Promise.resolve(ok);
+    }
+
+    /* the profiles (Shield privilege): asked once per opened device */
+    function loadRules() {
+        if (S.rulesLoading) {
+            return;
+        }
+        S.rulesLoading = true;
+        Promise.resolve(null).then(function (r) { /* read-only fork: profiles feature removed */
+            S.rulesLoading = false;
+            S.rules = r && r.settings ? { profiles: r.settings.profiles || [], quarantine: r.settings.quarantine || [],
+                states: (r.status && r.status.profiles) || [] } : false;
+            if (S.panelTab === 'rules') {
+                renderPanel(true);
+            }
+        });
+    }
+
+    function renderPanel(force) {
+        var p = panelEl();
+        if (!p) {
+            return;
+        }
+        var d = S.selected && S.devices[S.selected];
+        if (!d) {
+            if (S.selected) {
+                closePanel();
+            }
+            return;
+        }
+        /* a form being filled in is never rebuilt by a refresh */
+        if (!force && S.panelTab === 'settings') {
+            return;
+        }
+        var k = iconKey(d);
+        var up = parentOf(d.mac);
+        var lt = linkType(d.mac, up && S.devices[up] ? up : '');
+        var tabs = [['overview', 'fa-eye', t('overview', 'Overview')], ['settings', 'fa-gear', t('settings', 'Settings')],
+            ['rules', 'fa-shield-halved', t('rules', 'Rules')], ['manage', 'fa-sliders', t('manage', 'Manage')]];
+        var body = S.panelTab === 'settings' ? panelSettings(d) : S.panelTab === 'rules' ? panelRules(d) :
+            S.panelTab === 'manage' ? panelManage(d) : panelOverview(d);
+        var scroll = p.querySelector('.usn-p-body') ? p.querySelector('.usn-p-body').scrollTop : 0;
+        p.innerHTML = '<header class="usn-p-head"><span class="usn-tile-icon"><i class="fa ' + ICONS[k] + '" aria-hidden="true"></i></span>' +
+            '<span class="usn-p-title"><b id="usn-p-name">' + esc(label(d)) + '</b><small>' + esc(t('link_' + lt, LINK_NAMES[lt])) +
+            (up && S.devices[up] ? ' · ' + esc(label(S.devices[up])) : '') + ' · ' + esc(d.ips[0] || d.mac) + '</small></span>' +
+            '<button type="button" class="usn-p-close" data-usn-act="close" aria-label="' + esc(t('close', 'Close')) + '"><i class="fa fa-xmark"></i></button></header>' +
+            '<nav class="usn-p-tabs" role="tablist">' + tabs.map(function (x) {
+                return '<button type="button" role="tab" data-usn-tab="' + x[0] + '" aria-selected="' + (S.panelTab === x[0]) + '"><i class="fa ' + x[1] + '"></i> ' + esc(x[2]) + '</button>';
+            }).join('') + '</nav><div class="usn-p-body" role="tabpanel">' + body + '</div>';
+        p.querySelector('.usn-p-body').scrollTop = force ? 0 : scroll;
+        /* below the page's own top bar, whatever theme draws it */
+        var bar = document.querySelector('.navbar-fixed-top, .page-head');
+        var top = bar && getComputedStyle(bar).position === 'fixed' ? Math.max(0, Math.round(bar.getBoundingClientRect().bottom)) : 0;
+        p.style.setProperty('--usn-top', top + 'px');
+        p.classList.add('is-open');
+        p.setAttribute('aria-hidden', 'false');
+        p.setAttribute('aria-labelledby', 'usn-p-name');
+        updatePanelRate();
+    }
+
+    function updatePanelRate() {
+        var el = root.querySelector('[data-usn-panel-rate]');
+        var d = S.selected && S.devices[S.selected];
+        if (el && d) {
+            var r = deviceRate(d);
+            setHtml(el, S.live && (r.in || r.out) ? '<span class="usn-p-dl"><i class="fa fa-arrow-down"></i>' + esc(fmtBits(r.in)) + '</span>' +
+                '<span class="usn-p-ul"><i class="fa fa-arrow-up"></i>' + esc(fmtBits(r.out)) + '</span>' : '');
+        }
+    }
+
+    function bindPanel() {
+        var p = panelEl();
+        p.addEventListener('click', function (e) {
+            e.stopPropagation();            // never a click on the canvas behind it
+            var m = e.target.closest ? e.target.closest('[data-usn-manage]') : null;
+            if (m) {                        // copy what the page needs; the link opens it
+                var a = (S.manage || [])[+m.getAttribute('data-usn-manage')];
+                if (a && a.copy) {
+                    copyText(a.copy).then(function (ok) {
+                        if (ok) {
+                            toast(a.copy + ' ' + t('copied', 'copied: paste it on the page that opened.'), 'info');
+                        }
+                    });
+                }
+                return;
+            }
+            var b = e.target.closest ? e.target.closest('[data-usn-tab], [data-usn-act], [data-usn-goto], .usn-icon-opt') : null;
+            if (!b) {
+                return;
+            }
+            if (b.hasAttribute('data-usn-tab')) {
+                S.panelTab = b.getAttribute('data-usn-tab');
+                S.panelMsg = '';
+                renderPanel(true);
+                var tb = p.querySelector('[data-usn-tab="' + S.panelTab + '"]');
+                if (tb) {
+                    tb.focus({ preventScroll: true });
+                }
+            } else if (b.hasAttribute('data-usn-goto')) {
+                e.preventDefault();
+                openDevice(b.getAttribute('data-usn-goto'), 'overview');
+            } else if (b.classList.contains('usn-icon-opt')) {
+                p.querySelectorAll('.usn-icon-opt').forEach(function (x) { x.setAttribute('aria-pressed', 'false'); });
+                b.setAttribute('aria-pressed', 'true');
+            } else {
+                var act = b.getAttribute('data-usn-act');
+                if (act === 'close') {
+                    closePanel();
+                } else if (act === 'save') {
+                    save(S.selected, false);
+                } else if (act === 'reset') {
+                    save(S.selected, true);
+                } else if (act === 'aps') {
+                    openAps();
+                } else if (act === 'block') {
+                    toggleBlock(S.selected);
+                } else if (act === 'forget') {
+                    S.forgetAsk = S.selected;
+                    S.forgetMsg = '';
+                    renderPanel(true);
+                    var yes = p.querySelector('[data-usn-act="forget-yes"]');
+                    if (yes) {
+                        yes.focus({ preventScroll: true });
+                    }
+                } else if (act === 'forget-no') {
+                    S.forgetAsk = '';
+                    renderPanel(true);
+                } else if (act === 'forget-yes') {
+                    forgetDevice(S.selected);
+                }
+            }
+        });
+        p.addEventListener('input', function (e) {
+            if (e.target.classList && e.target.classList.contains('usn-through-find')) {
+                var q = String(e.target.value || '').toLowerCase();
+                p.querySelectorAll('.usn-through-opt').forEach(function (o) {
+                    o.hidden = !!q && o.textContent.toLowerCase().indexOf(q) === -1 && !o.querySelector('input').checked;
+                });
+            }
+        });
+        p.addEventListener('keydown', function (e) {
+            if (e.key === 'Enter' && e.target.id === 'usn-name') {
+                e.preventDefault();
+                save(S.selected, false);
+            }
+        });
+        document.addEventListener('keydown', function (e) {
+            if (e.key === 'Escape' && S.selected && !document.querySelector('.modal.in')) {
+                closePanel();
+            }
+        });
+    }
+
+    /* "Connected via" and "Connected through this device" in a device's window */
+    function viaHtml(d, net) {
+        var mac = d.mac;
+        var below = descendants(mac);
+        var above = ancestors(mac);
+        var same = Object.keys(S.devices).filter(function (m) {
+            return m !== mac && S.devices[m].ifid === d.ifid;
+        });
+        var infra = function (m) {
+            return ['ap', 'switch', 'router'].indexOf(iconKey(S.devices[m])) !== -1 ? 0 : 1;
+        };
+        var byName = function (a, b) {
+            return infra(a) - infra(b) || label(S.devices[a]).localeCompare(label(S.devices[b]));
+        };
+        var cur = handParent(mac);
+        var own = autoParent(mac);
+        var opts = '<option value="">' + esc(own && S.devices[own] ? t('viaAuto', 'Automatic') + ' (' + label(S.devices[own]) + ')' :
+            t('viaNetwork', 'Directly to') + ' ' + (net ? net.name : t('network', 'the network'))) + '</option>' +
+            same.filter(function (m) { return !below[m]; }).sort(byName).map(function (m) {
+                var o = S.devices[m];
+                return '<option value="' + esc(m) + '"' + (m === cur ? ' selected' : '') + '>' + esc(label(o)) +
+                    (o.ips[0] ? ' · ' + esc(o.ips[0]) : '') + '</option>';
+            }).join('');
+        var kids = same.filter(function (m) { return !above[m]; }).sort(function (a, b) {
+            var ka = parentOf(a) === mac ? 0 : 1, kb = parentOf(b) === mac ? 0 : 1;
+            return ka - kb || label(S.devices[a]).localeCompare(label(S.devices[b]));
+        });
+        var nKids = kids.filter(function (m) { return parentOf(m) === mac; }).length;
+        var open = nKids || infra(mac) === 0;
+        return '<div class="form-group usn-via"><label for="usn-via">' + esc(t('via', 'Connected via')) + '</label>' +
+            '<select id="usn-via" class="form-control">' + opts + '</select>' +
+            '<small class="usn-hint">' + esc(own ? t('viaApHint', 'Its access point says it is connected there. Pick something else only if that is wrong.') : t('viaHint', 'An access point or switch it connects through. The firewall cannot see this, so it is up to you; its wire on the map starts there.')) + '</small></div>' +
+            (kids.length ? '<details class="usn-through"' + (open ? ' open' : '') + '><summary>' +
+                esc(t('through', 'Devices connected through this')) + ' <span class="usn-chip">' + nKids + '</span></summary>' +
+                (kids.length > 6 ? '<input type="search" class="form-control input-sm usn-through-find" placeholder="' + esc(t('find', 'Find a device')) + '">' : '') +
+                '<div class="usn-through-list">' + kids.map(function (m) {
+                    var o = S.devices[m];
+                    var p = parentOf(m);
+                    var elsewhere = p && p !== mac && S.devices[p] ? ' · ' + esc(t('now', 'now via')) + ' ' + esc(label(S.devices[p])) : '';
+                    var auto = autoParent(m) && handParent(m) === '';      // its access point tells: nothing to set here
+                    return '<label class="usn-through-opt' + (auto ? ' is-auto' : '') + '"><input type="checkbox" value="' + esc(m) + '"' + (p === mac ? ' checked' : '') + (auto ? ' disabled' : '') + '>' +
+                        '<i class="fa ' + ICONS[iconKey(o)] + '" aria-hidden="true"></i><span><b>' + esc(label(o)) + '</b><small>' +
+                        esc(o.ips[0] || m) + elsewhere + (auto && p === mac ? ' · ' + esc(t('byWifi', 'on its Wi-Fi')) : '') + '</small></span></label>';
+                }).join('') + '</div></details>' : '');
+    }
+
+    /* save one device's label: what is not given stays as it was; nothing left: removed */
+    function putLabel(mac, patch) {
+        var l = S.labels[mac];
+        var next = { name: l ? l.name : '', icon: l ? l.icon : '', parent: l ? (l.parent || '') : '', link: l ? (l.link || '') : '',
+            port: l ? (l.port || '') : '', color: l ? (l.color || '') : '' };
+        Object.keys(patch).forEach(function (k) {
+            next[k] = patch[k];
+        });
+        var req;
+        var empty = !next.name && !next.icon && !next.parent && !next.link && !next.port && !next.color;
+        if (empty) {
+            req = l ? postJson('/api/vantage/networkmap/del_device/' + encodeURIComponent(l.uuid), {}) :
+                Promise.resolve({ result: 'deleted' });
+        } else {
+            var body = { device: { mac: mac, name: next.name, icon: next.icon, parent: next.parent, link: next.link, port: next.port, color: next.color } };
+            req = l ? postJson('/api/vantage/networkmap/set_device/' + encodeURIComponent(l.uuid), body) :
+                postJson('/api/vantage/networkmap/add_device', body);
+        }
+        return req.then(function (res) {
+            if (res && (res.result === 'saved' || res.result === 'deleted')) {
+                if (S.pins[mac] && ((l && l.parent) || '') !== (next.parent || '')) {
+                    /* it connects through something else now: where it was moved to meant the old one */
+                    delete S.pins[mac];
+                    S.pinsDirty = true;
+                    if (!S.arrange) {
+                        saveLayout();
+                    }
+                }
+                if (empty) {
+                    delete S.labels[mac];
+                } else {
+                    S.labels[mac] = { uuid: res.uuid || (l && l.uuid) || '', name: next.name, icon: next.icon, parent: next.parent, link: next.link,
+                        port: next.port, color: next.color };
+                }
+            }
+            return res;
+        });
+    }
+
+    /* save the panel's settings; reset: only the name and icon go back to what was detected */
+    function save(mac, reset) {
+        var p = panelEl();
+        var d = S.devices[mac];
+        if (!p || !d) {
+            return;
+        }
+        var msg = function (text, ok) {
+            var el = p.querySelector('.usn-dialog-msg');
+            if (el) {
+                el.textContent = text;
+                el.classList.toggle('is-ok', !!ok);
+            }
+        };
+        var nameEl = p.querySelector('#usn-name');
+        var name = reset || !nameEl ? '' : String(nameEl.value || '').trim();
+        var pressed = p.querySelector('.usn-icon-opt[aria-pressed="true"]');
+        var icon = reset || !pressed ? '' : pressed.getAttribute('data-icon');
+        msg('');
+        if (name.length > 64 || /[<>\x00-\x1f\x7f]/.test(name)) {
+            msg(t('nameError', 'Use up to 64 characters (no < or >).'));
+            return;
+        }
+        if (icon === 'auto') {
+            icon = '';
+        }
+        var own = { name: name, icon: icon };
+        var changes = [];
+        if (!reset) {
+            var via = p.querySelector('#usn-via');
+            if (via) {
+                own.parent = normMac(via.value) || '';
+            }
+            var lk = p.querySelector('input[name="usn-link"]:checked');
+            own.link = lk ? lk.value : '';
+            var pt = p.querySelector('#usn-port');
+            if (pt) {
+                own.port = own.parent ? '' : pt.value;   // a port only for what plugs into the firewall
+            }
+            /* devices ticked (or unticked) under "connected through this" */
+            p.querySelectorAll('.usn-through-list input[type="checkbox"]').forEach(function (cb) {
+                var m = normMac(cb.value);
+                if (!m || m === own.parent || cb.disabled) {
+                    return;
+                }
+                var was = parentOf(m) === mac;
+                if (cb.checked !== was) {
+                    changes.push([m, { parent: cb.checked ? mac : '' }]);
+                }
+            });
+        }
+        changes.unshift([mac, own]);
+        var buttons = p.querySelectorAll('.usn-p-actions .btn');
+        buttons.forEach(function (b) { b.disabled = true; });
+        /* one after the other: each is a configuration save */
+        var chain = Promise.resolve(null);
+        var failed = null;
+        changes.forEach(function (c) {
+            chain = chain.then(function () {
+                if (failed) {
+                    return null;
+                }
+                return putLabel(c[0], c[1]).then(function (res) {
+                    if (!(res && (res.result === 'saved' || res.result === 'deleted'))) {
+                        failed = res || {};
+                    }
+                });
+            });
+        });
+        chain.then(function () {
+            buttons.forEach(function (b) { b.disabled = false; });
+            if (!failed) {
+                S.panelMsg = t('saved', 'Saved.');
+                renderAll();
+                renderPanel(true);
+                var el = p.querySelector('.usn-dialog-msg');
+                if (el) {
+                    el.classList.add('is-ok');
+                }
+                /* sync uuids with the server */
+                fetchJson('/api/vantage/networkmap/search_device').then(function (data) {
+                    if (data) {
+                        var labels = {};
+                        rows(data).forEach(function (r) {
+                            var m = normMac(r && r.mac);
+                            if (m) {
+                                labels[m] = { uuid: r.uuid, name: String(r.name || ''), icon: String(r.icon || ''),
+                                    parent: normMac(r.parent) || '', link: String(r.link || ''), port: String(r.port || ''), color: String(r.color || '') };
+                            }
+                        });
+                        S.labels = labels;
+                        renderAll();
+                    }
+                });
+                return;
+            }
+            var text = t('saveError', 'Could not save the device label.');
+            if (failed.validations && typeof failed.validations === 'object') {
+                var v = Object.keys(failed.validations).map(function (k) { return failed.validations[k]; });
+                if (v.length) {
+                    text = v.join(' ');
+                }
+            } else if (failed.errorMessage) {
+                text = failed.errorMessage;
+            }
+            msg(text);
+        });
+    }
+
+    /* ---------------------------------------------------------- lifecycle */
+    var refreshTimer = null;
+    var refreshing = false;
+
+    function refresh(manual) {
+        if (refreshing) {
+            return;
+        }
+        refreshing = true;
+        clearTimeout(refreshTimer);
+        var btn = root.querySelector('[data-usn="refresh"] i');
+        if (btn && manual) {
+            btn.classList.add('fa-spin');
+        }
+        var aps = loadAps();
+        load().catch(function () {
+            S.failed = !S.loaded;
+        }).then(function () {
+            placeAps();
+            aps.then(function (ok) {
+                root.querySelector('[data-usn="aps"]').hidden = !(AP && S.canAps);
+                if (ok && S.aps.length) {
+                    renderAll();
+                }
+                if (AP) {
+                    AP.draw();
+                }
+            });
+            refreshing = false;
+            if (btn) {
+                btn.classList.remove('fa-spin');
+            }
+            renderAll();
+            if (S.loaded && S.goTo) {           // a link from the Wi-Fi page: networkmap#aa:bb:…
+                var there = normMac(S.goTo);
+                S.goTo = '';
+                if (S.devices[there]) {
+                    openDevice(there);
+                }
+            }
+            if (S.live && !trafficTimer && !trafficBusy) {
+                pollTraffic();
+            }
+            refreshTimer = setTimeout(function () { refresh(false); }, 30000);
+        });
+    }
+
+    document.addEventListener('visibilitychange', function () {
+        if (!document.hidden) {
+            refresh(false);
+            if (S.live) {
+                pollTraffic();
+            }
+        }
+    });
+
+    function start() {
+        S.goTo = /^#([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(location.hash) ? location.hash.slice(1) : '';
+        renderShell();
+        refresh(false);   /* starts live traffic once the interfaces are known */
+        inetStart();
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', start);
+    } else {
+        start();
+    }
+
+    /* exposed for tests */
+    window.VantageNetworkMap = { guessIcon: guessIcon, inSubnet: inSubnet, state: S, sameName: sameName, privateMac: privateMac };
+})();

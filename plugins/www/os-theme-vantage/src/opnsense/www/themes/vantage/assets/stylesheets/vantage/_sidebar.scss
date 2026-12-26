@@ -1,0 +1,399 @@
+// ===========================================================================
+// Vantage — the sidebar (#navigation, core base_menu_system.volt)
+//
+// macOS style: a light, frosted sidebar in light mode and graphite in dark;
+// each section's icon on its own coloured rounded square; the current page an
+// accent pill with white text; quiet sub-pages, no guide lines.
+// Collapsed: core opnsense_theme.js adds .col-sidebar-left and drives hover
+//            fly-outs with fixed pixel geometry (70px rail, 168px fly-outs,
+//            415px hover width). Those numbers are kept as-is.
+// ===========================================================================
+
+$us-rail-item-h: 58px;      // collapsed rail item (box incl. 3px margins = 64px)
+$us-fly-item-h:  30px;      // fly-out menu item
+
+#navigation.page-side {
+  top: 0;
+  margin-top: var(--us-top-h);
+  height: calc(100% - var(--us-top-h)) !important;
+  border-right: 0;
+  background: var(--us-side);
+  box-shadow: inset -1px 0 0 var(--us-side-line);
+  color: var(--us-side-text);
+  overscroll-behavior: contain;
+  scrollbar-color: var(--us-side-line) transparent;
+  -webkit-font-smoothing: antialiased;
+
+  &::-webkit-scrollbar-thumb { background: var(--us-side-line); background-clip: content-box; }
+  &::-webkit-scrollbar-thumb:hover { background: var(--us-side-press); background-clip: content-box; }
+}
+
+#navigation .page-side-nav {
+  padding: 10px 10px 28px;
+}
+
+#mainmenu,
+#mainmenu > .list-group {
+  margin: 0;
+  border: 0 !important;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+// ---------------------------------------------------------------- items
+//
+// Tree: level 1 (coloured icon tile + label + chevron), level 2 (small grey
+// icon + label, a chevron when it has a sub-menu), level 3 (label only) — each
+// level lined up under the text of its parent.
+// Collapsible containers carry no margin or padding (spacing comes from the
+// items' own padding): Bootstrap's height animation would otherwise end a few
+// pixels off and visibly snap.
+
+$us-l2-text:  40px;   // where level-2 text starts (under the level-1 label)
+$us-l3-text:  54px;   // where level-3 text starts (a step further in)
+
+#mainmenu .list-group-item {
+  position: relative;
+  margin: 0;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--us-side-text);
+  font-size: 13.5px;
+  letter-spacing: -.005em;
+  line-height: 20px;
+  white-space: nowrap;
+  text-decoration: none;
+  transition: background-color .12s linear, color .12s linear;
+
+  &:hover {
+    background: var(--us-side-hover);
+    color: var(--us-side-text-hi);
+  }
+  &:active { background: var(--us-side-press); }
+
+  // keyboard focus only: a mouse click must not leave a ring behind
+  &:focus { outline: 0; box-shadow: none; }
+  &:focus-visible {
+    background: var(--us-side-hover);
+    color: var(--us-side-text-hi);
+    outline: 2px solid color-mix(in srgb, var(--us-accent) 70%, transparent);
+    outline-offset: -2px;
+  }
+
+  // core's marker bar: not used (the current page is a filled pill)
+  &::before { display: none; }
+
+  .caret { display: none; }
+}
+#mainmenu > div + div { margin-top: 1px; }
+
+// chevron on every item that opens a sub-menu (rotates on the GPU)
+#navigation:not(.col-sidebar-left) #mainmenu a.list-group-item[data-toggle="collapse"]::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: 13px;
+  width: 6px;
+  height: 6px;
+  margin-top: -4px;
+  border-right: 1.6px solid currentColor;
+  border-bottom: 1.6px solid currentColor;
+  border-radius: 0 0 1px 0;
+  opacity: .35;
+  transform: rotate(-45deg);
+  transition: transform .22s cubic-bezier(.2, 0, 0, 1), opacity .12s linear;
+}
+#navigation:not(.col-sidebar-left) #mainmenu a.list-group-item[data-toggle="collapse"][aria-expanded="true"]::after,
+#navigation:not(.col-sidebar-left) #mainmenu a.list-group-item[data-toggle="collapse"]:not([aria-expanded="false"]):has(+ .collapse.in)::after {
+  opacity: .55;
+  transform: rotate(45deg);
+}
+
+// top level: a line icon in the text colour (UniFi OS style); the section you are in takes the accent
+#mainmenu > div > a.list-group-item {
+  display: flex;
+  align-items: center;
+  padding: 6px 28px 6px 10px;
+  font-weight: 500;
+
+  > .__iconspacer {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    width: 20px;
+    height: 20px;
+    margin-right: 10px;
+    padding: 0;
+    color: var(--us-side-text-2);
+    font-size: 14px;
+    line-height: 1;
+    text-align: center;
+    transition: color .15s linear, transform .18s cubic-bezier(.2, 0, 0, 1);
+  }
+
+  &:hover > .__iconspacer { color: var(--us-side-text-hi); }
+  &[aria-expanded="true"],
+  &.active-menu-title { color: var(--us-side-text-hi); }
+  &.active-menu-title > .__iconspacer,
+  &[aria-expanded="true"] > .__iconspacer { color: var(--us-accent); }
+}
+
+// second level: core renders "label | icon" as a table; show the label alone,
+// lined up under the section's label (UniFi OS style: no icons on sub-pages). Selectors match by structure, not by the
+// .collapse class: Bootstrap swaps it for .collapsing while animating, and a
+// style change between the two states made the panel snap at the end.
+#mainmenu > div > div > a.list-group-item {
+  padding: 5px 28px 5px $us-l2-text;
+  color: var(--us-side-text);
+  font-size: 13px;
+
+  > div,
+  > div > div {
+    display: flex !important;
+    align-items: center;
+    width: 100%;
+    min-width: 0;
+  }
+  > div > div > div:first-child {
+    display: block !important;
+    min-width: 0;
+    // long labels ("Dnsmasq DNS & DHCP") wrap instead of being cut off
+    white-space: normal;
+    overflow-wrap: break-word;
+    line-height: 18px;
+  }
+  > div > div > div:last-child {
+    display: none !important;
+  }
+
+  &:hover { color: var(--us-side-text-hi); }
+  &[aria-expanded="true"],
+  &.active-menu-title { color: var(--us-side-text-hi); }
+}
+
+// third level (core inline <style> forces padding-left: 54px !important)
+#mainmenu a.list-group-item.menu-level-3-item {
+  padding: 5px 12px 5px $us-l3-text !important;
+  color: var(--us-side-text-2);
+  font-size: 12.5px;
+  line-height: 18px;
+  white-space: normal;
+  overflow-wrap: break-word;
+
+  &:hover { color: var(--us-side-text-hi); }
+}
+
+// the current page: an accent pill, white text and icon
+#mainmenu .list-group-item.active,
+#mainmenu .active-menu .list-group-item.active,
+#mainmenu .active-menu-title.active {
+  background: var(--us-side-active);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--us-side-active) 35%, transparent);
+  color: var(--us-side-active-text) !important;
+  font-weight: 500;
+
+  &:hover { background: var(--us-side-active); }
+  .us-alert-badge { background: var(--us-on-accent); color: var(--us-crit); }
+}
+
+// core decorates every item of the open section; keep that neutral
+#mainmenu .active-menu a,
+#mainmenu .active-menu-title {
+  background-color: transparent;
+}
+#mainmenu .active-menu a:not(.active):hover { background: var(--us-side-hover); }
+
+// open sub-menus (expanded sidebar only): padding instead of margins, no guide lines
+#navigation:not(.col-sidebar-left) #mainmenu > div > div,
+#navigation:not(.col-sidebar-left) #mainmenu > div > div > div {
+  position: relative;
+  // no padding or margin: Bootstrap animates to scrollHeight through jQuery's
+  // .height(), which adds padding on top — the panel then overshoots and snaps
+  margin: 0;
+  padding: 0;
+}
+// a little air after an open section
+#navigation:not(.col-sidebar-left) #mainmenu > div > div.in { padding-bottom: 4px; }
+
+// ------------------------------------------------------- collapsed rail
+#navigation.col-sidebar-left {
+  > div.row > nav.page-side-nav {
+    padding: 6px 0 24px;
+    border-right: 0;
+    background: var(--us-side);
+  }
+
+  > div > nav > #mainmenu > div > a.list-group-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    width: $us-rail-item-h;
+    height: $us-rail-item-h;
+    margin: 3px 6px;
+    padding: 4px 2px;
+    border: 0;
+    border-radius: var(--us-radius);
+    font-size: 10.5px;
+    font-weight: 500;
+    line-height: 1.15;
+    text-align: center;
+
+    > span.fa,
+    > span.fa-solid,
+    > span.glyphicon,
+    > span.__iconspacer {
+      width: 26px;
+      height: 26px;
+      margin: 0;
+      padding: 0;
+      font-size: 18px;
+    }
+
+    > span:last-child {
+      display: block;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    &::before { display: none; }
+
+    &[aria-expanded="true"] { background: var(--us-side-hover); }
+  }
+
+  // fly-out panels
+  > div > nav > #mainmenu > div > div.collapse.in,
+  > div > nav > #mainmenu > div > div.collapse.in > div.collapse.in {
+    padding: 4px;
+    border: 0;
+    border-radius: 12px;
+    background: var(--us-side-2);
+    box-shadow: var(--us-side-shadow);
+  }
+
+  > div > nav > #mainmenu > div > div.collapse.in {
+    margin-top: -($us-rail-item-h + 3px);
+  }
+
+  > div > nav > #mainmenu > div > div.collapse.in > div.collapse.in {
+    margin-top: -($us-fly-item-h + 5px);
+  }
+
+  > div > nav > #mainmenu > div > div.collapse.in > a.list-group-item,
+  > div > nav > #mainmenu > div > div.collapse.in > div.collapse.in > a.list-group-item {
+    height: $us-fly-item-h;
+    margin: 0;
+    padding: 5px 10px !important;
+    border-radius: var(--us-radius-xs);
+    background-color: transparent !important;
+    color: var(--us-side-text);
+    font-size: 13px !important;
+    line-height: 20px;
+
+    &:hover, &:focus { background-color: var(--us-side-hover) !important; color: var(--us-side-text-hi); }
+    &.active { background-color: var(--us-side-active) !important; color: var(--us-side-active-text); }
+    &::before { display: none; }
+  }
+}
+
+// ----------------------------------------------------- phone drawer (<768)
+@media (max-width: 767px) {
+  #navigation.page-side.collapse.in {
+    box-shadow: var(--us-shadow-pop);
+  }
+  #navigation .page-side-nav { padding-bottom: 40px; }
+}
+
+// Lobby: Shield — unseen alerts (theme.js shieldBadge)
+.us-alert-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  margin-left: auto;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--us-crit);
+  color: var(--us-on-accent);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  animation: us-badge-in .3s var(--us-ease, ease) both;
+}
+#mainmenu a.list-group-item:has(> .us-alert-badge) { display: flex; align-items: center; }
+@keyframes us-badge-in { from { opacity: 0; transform: scale(.6); } }
+@media (prefers-reduced-motion: reduce) { .us-alert-badge { animation: none; } }
+#mainmenu a.list-group-item[data-toggle="collapse"] { position: relative; }
+.us-alert-dot {
+  position: absolute;
+  top: 2px;
+  left: 24px;
+  width: 8px;
+  height: 8px;
+  border: 2px solid var(--us-side);
+  border-radius: 50%;
+  background: var(--us-crit);
+  box-sizing: content-box;
+}
+
+// ------------------------------------------------- section icons (UniFi OS style)
+// Thin rounded line icons drawn white on the coloured tiles, replacing core's
+// Font Awesome glyphs for the built-in sections (plugins' sections keep theirs).
+#mainmenu > div > a.list-group-item > .__iconspacer { position: relative; }
+#mainmenu > div > a[href="#Favorites"] { --us-ico: url("/ui/themes/vantage/build/images/menu/favorites.svg"); }
+#mainmenu > div > a[href="#Lobby"] { --us-ico: url("/ui/themes/vantage/build/images/menu/lobby.svg"); }
+#mainmenu > div > a[href="#Reporting"] { --us-ico: url("/ui/themes/vantage/build/images/menu/reporting.svg"); }
+#mainmenu > div > a[href="#System"] { --us-ico: url("/ui/themes/vantage/build/images/menu/system.svg"); }
+#mainmenu > div > a[href="#Interfaces"] { --us-ico: url("/ui/themes/vantage/build/images/menu/interfaces.svg"); }
+#mainmenu > div > a[href="#Firewall"] { --us-ico: url("/ui/themes/vantage/build/images/menu/firewall.svg"); }
+#mainmenu > div > a[href="#VPN"] { --us-ico: url("/ui/themes/vantage/build/images/menu/vpn.svg"); }
+#mainmenu > div > a[href="#Services"] { --us-ico: url("/ui/themes/vantage/build/images/menu/services.svg"); }
+#mainmenu > div > a[href="#Power"] { --us-ico: url("/ui/themes/vantage/build/images/menu/power.svg"); }
+#mainmenu > div > a[href="#Help"] { --us-ico: url("/ui/themes/vantage/build/images/menu/help.svg"); }
+:is(a[href="#Favorites"], a[href="#Lobby"], a[href="#Reporting"], a[href="#System"], a[href="#Interfaces"], a[href="#Firewall"], a[href="#VPN"], a[href="#Services"], a[href="#Power"], a[href="#Help"]) > .__iconspacer {
+  &::before { visibility: hidden; }
+  &::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    width: 20px;
+    height: 20px;
+    background: currentColor;
+    -webkit-mask: var(--us-ico) center / contain no-repeat;
+    mask: var(--us-ico) center / contain no-repeat;
+  }
+}
+#navigation.col-sidebar-left :is(a[href="#Favorites"], a[href="#Lobby"], a[href="#Reporting"], a[href="#System"], a[href="#Interfaces"], a[href="#Firewall"], a[href="#VPN"], a[href="#Services"], a[href="#Power"], a[href="#Help"]) > .__iconspacer::after { width: 24px; height: 24px; }
+
+// ------------------------------------------------------------- motion
+// sections open and close on one smooth curve (Bootstrap's default is .35s ease)
+#navigation:not(.col-sidebar-left) #mainmenu .collapsing {
+  transition: height .26s cubic-bezier(.2, 0, 0, 1);
+}
+// the icon nudges a little under the pointer
+#mainmenu > div > a.list-group-item:hover > .__iconspacer { transform: translateX(1px); }
+// collapsed rail: the fly-out eases in beside its icon instead of popping
+#navigation.col-sidebar-left > div > nav > #mainmenu > div > div.collapse.in,
+#navigation.col-sidebar-left > div > nav > #mainmenu > div > div.collapse.in > div.collapse.in {
+  transform-origin: left top;
+  animation: us-fly-in .17s cubic-bezier(.2, 0, 0, 1) both;
+}
+@keyframes us-fly-in {
+  from { opacity: 0; transform: translateX(-6px) scale(.985); }
+}
+@media (prefers-reduced-motion: reduce) {
+  #navigation:not(.col-sidebar-left) #mainmenu .collapsing { transition: none; }
+  #mainmenu > div > a.list-group-item > .__iconspacer { transition: none; }
+  #mainmenu > div > a.list-group-item:hover > .__iconspacer { transform: none; }
+  #navigation.col-sidebar-left > div > nav > #mainmenu > div > div.collapse.in,
+  #navigation.col-sidebar-left > div > nav > #mainmenu > div > div.collapse.in > div.collapse.in { animation: none; }
+}

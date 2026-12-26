@@ -1,0 +1,19 @@
+Adds two read-only pages to the OPNsense Lobby, in the style of UniFi OS:
+
+Lobby: Network Map — a live topology of the internet, the firewall, its
+networks and every device, with per-device live speed and 24-hour/all-time
+traffic, custom device names and icons, drag-to-arrange and a per-port view.
+It reads ARP, DHCP leases, interface state and pf connection counters only.
+
+Lobby: Traffic Map — a live world map of which countries the network is
+talking to, with the top 20 countries and the networks behind them.
+IP-to-country data (DB-IP Lite, iptoasn.com) is stored on the firewall and
+refreshed daily.
+
+This is a private fork of Vantage with every firewall-, DNS- and NAT-writing
+feature removed (Shield, Privacy, Wi-Fi/AP management, block page, device
+profiles, the self-updater). The maps are strictly read-only; the only
+outbound traffic is the daily IP-to-country database download for the
+Traffic Map, run as a normal cron job you can disable.
+
+WWW: https://github.com/ox1d3x3/vantage

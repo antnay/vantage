@@ -1,0 +1,13 @@
+{
+  "name": "opnsense-vantage",
+  "private": true,
+  "description": "UniFi-OS style theme + Network/Traffic Map plugins for OPNsense (private fork)",
+  "license": "BSD-2-Clause",
+  "scripts": {
+    "build": "node scripts/build-theme.mjs",
+    "check": "node scripts/build-theme.mjs --check"
+  },
+  "devDependencies": {
+    "sass": "1.108.2"
+  }
+}

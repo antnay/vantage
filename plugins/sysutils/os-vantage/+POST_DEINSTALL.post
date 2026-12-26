@@ -1,0 +1,9 @@
+# remove the IP databases and the Traffic Map's scratch file
+rm -rf /var/db/vantage /tmp/vantage-trafficmap.json /usr/local/opnsense/scripts/vantage/__pycache__
+
+# refresh the GUI caches and unload the configd actions
+rm -f /var/lib/php/tmp/opnsense_menu_cache.xml /var/lib/php/tmp/opnsense_acl_cache.json
+if [ -f /usr/local/opnsense/www/index.php ]; then
+	touch /usr/local/opnsense/www/index.php
+fi
+service configd restart >/dev/null 2>&1 || true

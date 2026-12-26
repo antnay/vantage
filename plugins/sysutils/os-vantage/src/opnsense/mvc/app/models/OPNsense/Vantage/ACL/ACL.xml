@@ -1,0 +1,23 @@
+<acl>
+    <page-vantage-networkmap>
+        <name>Lobby: Network Map</name>
+        <patterns>
+            <pattern>ui/vantage/networkmap*</pattern>
+            <pattern>api/vantage/networkmap/*</pattern>
+            <pattern>api/vantage/internet/*</pattern>
+        </patterns>
+    </page-vantage-networkmap>
+    <page-vantage-trafficmap>
+        <name>Lobby: Traffic Map</name>
+        <patterns>
+            <pattern>ui/vantage/trafficmap*</pattern>
+            <pattern>api/vantage/trafficmap/*</pattern>
+        </patterns>
+    </page-vantage-trafficmap>
+    <page-vantage-internet>
+        <name>Lobby: Internet health</name>
+        <patterns>
+            <pattern>api/vantage/internet/*</pattern>
+        </patterns>
+    </page-vantage-internet>
+</acl>
